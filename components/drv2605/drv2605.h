@@ -27,6 +27,8 @@ class DRV2605 : public Component, public i2c::I2CDevice {
   void set_lra_frequency(float hz) { this->lra_frequency_hz_ = hz; }
   void set_rated_voltage(float v) { this->rated_voltage_ = v; }
   void set_max_voltage(float v) { this->max_voltage_ = v; }
+  // Potencia máxima (0–100 %): escala la amplitud de todos los `pulse`. 0 = háptico apagado.
+  void set_max_amplitude(float pct) { this->max_amplitude_pct_ = pct < 0 ? 0 : (pct > 100 ? 100 : pct); }
 
   // Reproduce un efecto (1–123) de la biblioteca ROM y vuelve a standby al terminar.
   void play(uint8_t effect);
@@ -56,6 +58,7 @@ class DRV2605 : public Component, public i2c::I2CDevice {
   float lra_frequency_hz_{0.0f};
   float rated_voltage_{0.0f};
   float max_voltage_{0.0f};
+  float max_amplitude_pct_{100.0f};
   bool in_standby_{true};
   uint32_t last_pulse_ms_{0};
   CallbackManager<void()> drive_cb_;

@@ -23,6 +23,7 @@ CONF_CUBO_SYSTEM_ID = "cubo_system_id"
 CONF_HOLD_LOW_PINS = "hold_low_pins"
 CONF_LOW_BATTERY_PIN = "low_battery_pin"
 CONF_PARTITION_TABLE = "partition_table"
+CONF_ISOLATE_PINS = "isolate_pins"
 
 # Tabla de particiones de Inua para 4 MB: 2 x 1984 kB de programa y 64 kB de datos. Viaja con el
 # componente y no como archivo suelto al lado del YAML: cuando alguien adopta el cubo, ESPHome baja
@@ -46,6 +47,9 @@ CONFIG_SCHEMA = cv.Schema(
         # GPIO RTC (0-21) con la alerta de batería baja (open-drain, activo bajo). Al dormir se le
         # activa el pull-up interno y, si despierta por él, la causa es "batería baja".
         cv.Optional(CONF_LOW_BATTERY_PIN): cv.int_range(min=0, max=21),
+        # GPIO RTC (0-21) que quedan al aire en la placa: al dormir se aíslan (sin entrada, salida
+        # ni pulls) para que una entrada flotando no consuma.
+        cv.Optional(CONF_ISOLATE_PINS, default=[]): cv.ensure_list(cv.int_range(min=0, max=21)),
         # true: usa la tabla de particiones de Inua (necesita flash de 4 MB y que `esp32:` no tenga
         # `partitions:`). false: queda la tabla por defecto de ESPHome.
         cv.Optional(CONF_PARTITION_TABLE, default=True): cv.boolean,
@@ -73,6 +77,8 @@ async def to_code(config):
     await cg.register_component(var, config)
     for p in config[CONF_HOLD_LOW_PINS]:
         cg.add(var.add_hold_low_pin(p))
+    for p in config[CONF_ISOLATE_PINS]:
+        cg.add(var.add_isolate_pin(p))
     if CONF_LOW_BATTERY_PIN in config:
         cg.add(var.set_low_battery_pin(config[CONF_LOW_BATTERY_PIN]))
     if config[CONF_PARTITION_TABLE]:

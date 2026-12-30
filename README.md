@@ -7,8 +7,8 @@ feel a haptic click for every step. On its charging dock it also works as a voic
 The firmware is [ESPHome](https://esphome.io) on ESP-IDF and talks to Home Assistant over the
 native API, on your local network. No cloud and no account.
 
-> **Status: prototype.** The firmware compiles with ESPHome 2026.10.2 and needs 2026.10.0 or newer.
-> It has **not been tested on the hardware yet**: the first boards are being made. Expect changes.
+> **Status: working prototype.** This firmware runs on the cube every day. It needs ESPHome
+> 2026.10.0 or newer.
 
 ## Hardware
 
@@ -32,8 +32,6 @@ and sleep handling.
   as a knob, in steps of 15°. A short push is a slide, a light tap on the top face is a tap, and a
   strong shake is a shake. Every gesture is sent to Home Assistant as an event.
 - **Haptics.** One pulse per knob step, two for a slide, a full click when the face changes.
-- **Gestures are not lost while connecting.** If the cube has just woken up and Home Assistant is
-  not connected yet, gestures are queued (up to 12, for 8 s) and sent as soon as it connects.
 - **Voice assistant.** Put the assistant face up, or say the wake word while the cube is on its
   dock. Answers play on the speaker. Needs an Assist pipeline in Home Assistant.
 - **Media player.** Home Assistant can send speech, announcements or audio to the cube.
@@ -41,8 +39,8 @@ and sleep handling.
   which room it is in, so the same gesture can control the lights of that room. Beacons are
   learned from Home Assistant, without recompiling.
 - **Battery.** Real state of charge from the fuel gauge. Off the dock the cube goes to deep sleep
-  after 20 s without movement and wakes up when touched. Estimated sleep current: about 80 µA,
-  not measured yet. At 5 % it cuts the battery off to protect the cell, until it is docked again.
+  after 10 s without movement and wakes up when you pick it up. Measured sleep current: 125 µA.
+  At 5 % it cuts the battery off to protect the cell, until it is docked again.
 - **No vibration while audio plays.** The motor is blocked while the speaker is playing.
 
 ## Files
@@ -97,13 +95,13 @@ A partition table can only be changed over USB, not over the air. Units ship wit
 
 All gestures arrive on the `Gesture` event entity. Its `event_type` is one of:
 
-`face_changed`, `rotate_cw`, `rotate_ccw`, `slide_x_plus`, `slide_x_minus`, `slide_y_plus`,
-`slide_y_minus`, `slide_z_plus`, `slide_z_minus`, `tap`, `shake`
+`rotate_cw`, `rotate_ccw`, `slide_forward`, `slide_back`, `slide_left`, `slide_right`, `tap`,
+`shake`, `face_x_plus`, `face_x_minus`, `face_y_plus`, `face_y_minus`, `face_z_plus`,
+`face_z_minus`
 
-Slides are reported on the cube's own axes. Which one is left or right depends on how the cube is
-lying and where you are, so map them per face in your automations.
+Forward, back, left and right are the same whatever face is up and however the cube is turned.
 
-Example: volume with the knob while the Music face is up.
+Example: volume with the knob while face 3 is up.
 
 ```yaml
 automation:
@@ -113,8 +111,8 @@ automation:
         entity_id: event.inua_gesture
     condition:
       - condition: state
-        entity_id: sensor.inua_face_up
-        state: "Music"
+        entity_id: sensor.inua_face_number
+        state: "3"
       - condition: template
         value_template: "{{ trigger.to_state.attributes.event_type in ['rotate_cw', 'rotate_ccw'] }}"
     action:
@@ -129,12 +127,11 @@ Entity IDs depend on the device name. With `name: inua` they look like `event.in
 
 ### Faces
 
-The faces are numbered Face 1 to Face 6, in the fixed axis order of the sensor: +X, −X, +Y, −Y,
-+Z, −Z. Their names are text entities, **Face 1** to **Face 6**, and are stored on the cube.
-Default names: Music, Blinds, Climate, Lights, Assistant, Rest. To find out which physical face is
-which, put it up and look at **Face Up**.
+The cube only reports which face is up, by the number engraved on it (**Face Number**). What
+each face does, and its name, are set in the Inua integration for Home Assistant.
 
-**Assistant Face** picks the face that starts the voice assistant, or None.
+The only face setting stored on the cube is **Assistant Face**: the face that starts the voice
+assistant, or None.
 
 ### Rooms
 
@@ -152,15 +149,15 @@ them. The current room is in **Room**, so an automation can target that area.
 
 | Type | Entities |
 |---|---|
-| Sensors | Battery, Battery Voltage, Battery Charge Rate, Battery Time to Empty, Battery Time to Full, Charge Current, Input Voltage, Knob Angle, IMU Temperature, Beacon Signal |
-| Binary sensors | Docked, Charging, USB Connected, Motion, Battery Alert, Update Mode (HA) |
-| Text sensors | Face Up, Room, Beacons, Charge Status, Charger Fault, Wake Cause |
+| Sensors | Face Number, Battery, Battery Voltage, Battery Charge Rate, Battery Time to Empty, Battery Time to Full, Battery Temperature, Charge Current, Input Voltage, Knob Angle, IMU Temperature, Room Beacon, Beacon Signal, WiFi Signal |
+| Binary sensors | Docked, Charging, USB Connected, Motion, Battery Alert |
+| Text sensors | Room, Beacons, Battery Time Left, Charge Status, Charger Fault, Wake Cause |
 | Event | Gesture |
 | Controls | Stay Awake, Volume, Media Player |
-| Buttons | Listen, Sleep Now, Test Haptics, Ship Mode, Restart, Learn Beacon, Forget Room Beacons, Forget All Beacons |
-| Settings stored on the cube | Face 1 to Face 6, Assistant Face, Room to Learn |
+| Buttons | Listen, Sleep Now, Test Haptics, Play Haptic Effect, Ship Mode, Reset Battery Estimate, Restart, Learn Beacon, Forget Room Beacons, Forget All Beacons |
+| Settings stored on the cube | Assistant Face, Room to Learn, Beacon MAC to Learn, Room Hysteresis, Knob Step, Slide Threshold, Tap Threshold, Haptic Strength, Haptic Frequency, Haptic Effect, Haptic Rotate, Haptic Slide, Haptic Tap, Haptic Face Change |
 
-**Update Mode (HA)** follows a toggle helper you create in Home Assistant,
+To update the cube over the air, create a toggle helper in Home Assistant called
 `input_boolean.inua_ota_mode`. While it is on, the cube does not go to sleep, so it can be
 updated over the air. One helper serves all your cubes; to use another one, set the
 `update_mode_helper` substitution.

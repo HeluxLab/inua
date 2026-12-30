@@ -13,6 +13,7 @@ from . import CONF_CUBO_ROOM_ID, CuboRoom
 DEPENDENCIES = ["cubo_room"]
 
 CONF_RSSI = "rssi"
+CONF_ROOM_BEACON = "room_beacon"
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -25,6 +26,12 @@ CONFIG_SCHEMA = cv.Schema(
             state_class=STATE_CLASS_MEASUREMENT,
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
         ),
+        # Minor de la baliza `auto_ibeacon` de la habitación actual; vacío si la habitación no es
+        # de una de esas balizas (no se oye ninguna, o ganó una aprendida por MAC).
+        cv.Optional(CONF_ROOM_BEACON): sensor.sensor_schema(
+            accuracy_decimals=0,
+            icon="mdi:map-marker-radius",
+        ),
     }
 )
 
@@ -34,3 +41,6 @@ async def to_code(config):
     if CONF_RSSI in config:
         sens = await sensor.new_sensor(config[CONF_RSSI])
         cg.add(hub.set_rssi_sensor(sens))
+    if CONF_ROOM_BEACON in config:
+        sens = await sensor.new_sensor(config[CONF_ROOM_BEACON])
+        cg.add(hub.set_room_beacon_sensor(sens))

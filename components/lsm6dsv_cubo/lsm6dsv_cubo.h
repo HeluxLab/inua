@@ -29,8 +29,8 @@ enum Face : uint8_t {
 class GestureEvent : public event::Event {};
 
 // Despierto: acelerómetro y giróscopo a 60 Hz en alto rendimiento, fusión SFLP a 60 Hz
-// batcheando el vector gravedad en la FIFO (≈ 0,65 mA). Dormido (arm_wake): giróscopo y
-// fusión apagados, acelerómetro en low-power 1 a 15 Hz con la función wake-up latcheada
+// batcheando el vector gravedad en la FIFO (≈ 0,65 mA). Dormido (arm_wake): fusión apagada,
+// giróscopo que el chip prende solo con movimiento, acelerómetro en low-power 1 a 15 Hz con la función wake-up latcheada
 // en INT1 (≈ 7 µA).
 // Con el toque habilitado (tap_threshold > 0) el acelerómetro pasa a 480 Hz, que es el mínimo
 // que pide ST para el detector de toque del chip (AN5763 §5.5); el consumo en alto rendimiento
@@ -39,6 +39,7 @@ class GestureEvent : public event::Event {};
 class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
  public:
   void setup() override;
+  void on_powerdown() override;
   void loop() override;
   void update() override;
   void dump_config() override;
@@ -53,7 +54,14 @@ class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
   void set_wake_threshold(uint16_t mg) { this->wake_threshold_mg_ = mg; }
   void set_wake_duration(uint8_t n) { this->wake_duration_ = n; }
   // mg de pendiente entre muestras a 480 Hz (pasos de 125 mg con ±4 g). 0 = sin toque.
-  void set_tap_threshold(uint16_t mg) { this->tap_threshold_mg_ = mg; }
+  // Con el cubo andando cambia el umbral en el acto (no prende ni apaga el toque: eso cambia el ODR).
+  void set_tap_threshold(uint16_t mg);
+  void set_ulp_wake(int sda, int scl, uint32_t period_ms, bool wake = true) {
+    this->ulp_sda_ = sda;
+    this->ulp_scl_ = scl;
+    this->ulp_period_ms_ = period_ms;
+    this->ulp_wake_cpu_ = wake;
+  }
   // Orden fijo: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z. También sirve con el cubo andando.
   void set_face_name(uint8_t i, const std::string &name);
 
@@ -86,7 +94,13 @@ class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
   bool is_moving() const { return this->moving_; }
   // true desde que venció idle_timeout sin movimiento hasta el próximo movimiento.
   bool is_idle() const { return this->idle_fired_; }
+  // En mano: levantado o inclinado (ver process_sample_). Vuelve a false al apoyarlo quieto.
+  bool is_carried() const { return this->carried_; }
   uint8_t get_face() const { return this->face_; }
+  // En el dock el cubo entra en una sola posición: al apoyarlo quieto, "adelante" se pone en cero.
+  void set_docked(bool docked);
+  // Grados (horario) entre el "adelante" de fábrica de la cara y el frente del dock.
+  void set_dock_forward(float deg) { this->dock_forward_ = deg; }
   std::string get_face_name() const {
     return this->face_ < 6 ? this->face_names_[this->face_] : std::string("?");
   }
@@ -100,22 +114,34 @@ class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
     STATE_ARMED,
     STATE_FAILED,
   };
-  enum SlideState : uint8_t { SLIDE_IDLE, SLIDE_PULSE, SLIDE_COOLDOWN };
+  enum SlideState : uint8_t { SLIDE_IDLE, SLIDE_PULSE, SLIDE_CONFIRM, SLIDE_COOLDOWN };
 
   bool write_reg_(uint8_t reg, uint8_t val);
   bool read_reg_(uint8_t reg, uint8_t *val);
   bool write_emb_(uint8_t reg, uint8_t val);  // registro de la página de funciones embebidas
   bool init_full_();
   void drain_fifo_();
+  float tap_shape_score_(float *hv, float *rebound);
   void process_sample_(const float *grv, const float *lia, const float *gyr, float dt);
   void fire_gesture_(const char *type);
   bool link_ready_() const;
   void service_pending_(uint32_t now);
   void publish_face_();
   bool tap_enabled_() const { return this->tap_threshold_mg_ > 0; }
+  uint8_t tap_ths_() const;  // umbral en LSB de 125 mg, 1–31
+  void write_tap_ths_();
   void set_tap_axis_(int axis);  // habilita el detector solo en el eje vertical (-1 = ninguno)
   void check_tap_(uint32_t now);
   bool was_still_before_(uint32_t now) const;
+  bool slide_competing_(uint32_t now) const;
+  void update_orientation_(const float *grv, const float *gyr, float dt, bool moving);
+  float face_heading_(uint8_t face) const;  // rumbo horario (°) del "adelante" de fábrica de esa cara
+  void rotate_q_(const float *w, float dt);
+  void to_world_(const float *v, float *wx, float *wy) const;
+  void end_carry_();
+  void replay_sleep_motion_();
+  uint16_t read_steps_();
+  bool write_page_(uint8_t page, uint8_t reg, uint8_t val);
 
   float step_degrees_{15.0f};
   float rotation_deadband_{6.0f};
@@ -125,6 +151,7 @@ class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
   uint16_t wake_threshold_mg_{80};
   uint8_t wake_duration_{2};
   uint16_t tap_threshold_mg_{500};
+  bool tap_configured_{false};  // el detector ya está programado: el umbral se puede cambiar en caliente
   std::string face_names_[6] = {"x+", "x-", "y+", "y-", "z+", "z-"};
 
   sensor::Sensor *knob_angle_sensor_{nullptr};
@@ -156,6 +183,28 @@ class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
   uint8_t init_retries_{0};
   uint8_t read_errors_{0};
   bool woke_from_sleep_{false};
+  bool ulp_dump_pending_{false};   // medición de despertares: volcar las lecturas del vigía al log
+  void dump_ulp_samples_();
+  // Marcas de arranque (medición 2026-12-26, temporal): ms desde que arrancó la app.
+  bool boot_marks_pending_{false};
+  uint32_t mark_setup_{0}, mark_wifi_{0}, mark_api_{0};
+
+  // rumbo: giro mientras dormía, puente hasta la primera muestra, traslado en la mano y dock
+  bool replayed_{false};
+  bool bridge_pending_{false};
+  uint32_t bridge_ms_{0};
+  float bridge_w_[3] = {0.0f, 0.0f, 0.0f};
+  uint16_t replay_total_{0}, replay_used_{0}, replay_invalid_{0};
+  float replay_yaw_{0.0f};
+  float carry_yaw_{0.0f};
+  float pick_yaw_{0.0f};
+  float fwd_var_{225.0f};        // cuán inseguro es "adelante" (grados al cuadrado); al arrancar, inseguro
+  uint16_t carry_steps0_{0};
+  uint16_t carry_steps_seen_{0};  // pasos en la última revisión de "plano pero moviéndose"
+  bool docked_{false};
+  bool dock_aligned_{false};
+  uint32_t dock_since_ms_{0};
+  float dock_forward_{0.0f};
 
   // gravedad del SFLP (m/s²) y cuándo llegó la última
   float grv_[3] = {0.0f, 0.0f, 0.0f};
@@ -174,24 +223,51 @@ class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
   uint32_t face_candidate_since_{0};
   uint32_t face_changed_ms_{0};
 
+  // en mano: levantado o inclinado; los gestos de mesa se ignoran hasta volver a apoyarlo quieto
+  bool carried_{false};
+  float lift_speed_{0.0f};       // velocidad vertical estimada (m/s), con fuga
+  uint32_t tilt_since_ms_{0};    // desde cuándo está inclinado (0 = derecho)
+  uint32_t table_since_ms_{0};   // desde cuándo está plano y sin subir ni bajar (0 = no lo está)
+  float tilt_deg_{0.0f};
+
   // perilla
   float knob_angle_{0.0f};
   float knob_accum_{0.0f};
+  float knob_held_{0.0f};  // giro visto mientras hay un toque pendiente
+  // Acelerómetro a 480 Hz (mesa contra dedo, 2026-12-13): últimas 160 muestras crudas (333 ms) y
+  // pasa-bajos por software que reemplaza al LPF2 apagado.
+  int16_t cap_buf_[160][3]{};
+  uint32_t cap_count_{0};
+  float acc_lp_[3]{0.0f, 0.0f, 0.0f};
+  bool acc_lp_valid_{false};
+  // Forma del golpe del toque pendiente (mesa contra dedo), calculada a los 30 muestras del aviso.
+  uint32_t shape_det_count_{0};
+  bool shape_pending_{false};
+  float shape_score_{-1.0f}, shape_hv_{0.0f}, shape_rebound_{0.0f};
   uint32_t last_rotate_ms_{0};
 
   // deslizamiento
   SlideState slide_state_{SLIDE_IDLE};
-  uint8_t slide_axis_{0};
-  int8_t slide_sign_{0};
+  float slide_imp_[2] = {0.0f, 0.0f};  // impulso del empujón en el plano de la mesa, en el mundo
   float slide_peak_{0.0f};
+  float slide_vert_peak_{0.0f};  // golpe vertical durante el pulso: si domina, era un toque
+  uint8_t slide_pulse_n_{0};     // muestras del pulso con el mismo signo antes del frenado
   uint32_t slide_start_ms_{0};
+  uint32_t prev_slide_ms_{0};    // last_slide_ms_ antes del candidato, para deshacerlo si era un toque
   uint32_t last_slide_ms_{0};
+  uint32_t slide_confirm_ms_{0};  // el deslizamiento sale recién si no resultó ser una sacudida
+  uint32_t last_knob_step_ms_{0};  // último clic de perilla (bloquea el deslizamiento)
 
   // toque: rachas de quietud (para exigir reposo antes y después del golpe) y candidato en espera
   bool still_{false};
   uint32_t still_since_ms_{0};
   uint32_t still_len_ms_{0};    // cuánto duró la quietud anterior al movimiento en curso
   uint32_t burst_start_ms_{0};  // cuándo empezó el movimiento en curso
+  int ulp_sda_{-1};             // vigía ULP: pines del bus I2C (GPIO RTC); -1 = sin vigía
+  int ulp_scl_{-1};
+  uint32_t ulp_period_ms_{100};
+  bool ulp_wake_cpu_{true};      // false: el vigía lee pero no despierta (medición de consumo)
+  bool queue_offline_{false};  // guardar los gestos hechos sin conexión y mandarlos al conectar
   bool tap_pending_{false};
   uint32_t tap_pending_ms_{0};
   uint32_t last_tap_ms_{0};
@@ -199,6 +275,8 @@ class LSM6DSVCubo : public PollingComponent, public i2c::I2CDevice {
   uint32_t tap_inhibit_len_ms_{0};
 
   uint32_t last_shake_ms_{0};
+  uint32_t shake_first_ms_{0};  // primer pico de la sacudida en curso
+  bool shake_above_{false};
   uint32_t last_sample_ms_{0};
   uint32_t last_temp_ms_{0};
 };

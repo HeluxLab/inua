@@ -21,6 +21,7 @@ static const char *const TAG = "cubo_room";
 static const uint32_t RTC_MAGIC = 0x526F6F6D;  // "Room"
 static RTC_DATA_ATTR uint32_t rtc_magic = 0;
 static RTC_DATA_ATTR uint32_t rtc_room_hash = 0;
+static RTC_DATA_ATTR int32_t rtc_room_minor = -1;  // minor si la habitación era de una baliza automática
 
 static const uint32_t EVAL_INTERVAL_MS = 250;
 static const uint32_t RSSI_PUBLISH_MS = 5000;
@@ -114,6 +115,78 @@ void CuboRoom::add_ibeacon(const std::string &room, uint64_t uuid_hi, uint64_t u
   b.offset = (int8_t) offset;
   this->logic_.beacons.push_back(b);
   this->any_ibeacon_ = true;
+}
+
+void CuboRoom::set_auto_ibeacon(uint64_t uuid_hi, uint64_t uuid_lo, int major) {
+  for (int i = 0; i < 8; i++) {
+    this->auto_uuid_[i] = (uint8_t) (uuid_hi >> (56 - 8 * i));
+    this->auto_uuid_[8 + i] = (uint8_t) (uuid_lo >> (56 - 8 * i));
+  }
+  this->auto_major_ = (uint16_t) major;
+  this->auto_enabled_ = true;
+}
+
+// Agrega la baliza automática de ese minor como habitación "Beacon <minor>". Devuelve su índice o -1.
+int CuboRoom::add_auto_beacon_(uint16_t minor) {
+  size_t count = 0;
+  for (const Beacon &b : this->logic_.beacons) {
+    if (b.automatic)
+      count++;
+  }
+  if (count >= MAX_AUTO)
+    return -1;
+  char name[16];
+  snprintf(name, sizeof(name), "Beacon %u", (unsigned) minor);
+  Beacon b;
+  b.room = this->room_index_(name);
+  b.by_mac = false;
+  b.automatic = true;
+  memcpy(b.uuid, this->auto_uuid_, 16);
+  b.major = this->auto_major_;
+  b.minor = minor;
+  b.offset = minor < MAX_AUTO_MINOR ? this->auto_offsets_[minor] : 0;
+  this->logic_.beacons.push_back(b);
+  ESP_LOGI(TAG, "Baliza nueva reconocida sola: %s", name);
+  return (int) this->logic_.beacons.size() - 1;
+}
+
+void CuboRoom::set_auto_offset(int minor, int db) {
+  if (minor < 0 || minor >= (int) MAX_AUTO_MINOR)
+    return;
+  if (db < -30)
+    db = -30;
+  if (db > 30)
+    db = 30;
+  const int8_t old = this->auto_offsets_[minor];
+  if (old == (int8_t) db)
+    return;
+  this->auto_offsets_[minor] = (int8_t) db;
+  for (Beacon &b : this->logic_.beacons) {
+    if (b.automatic && b.minor == minor) {
+      b.rssi += (float) (db - old);  // la lectura filtrada sigue, corrida por la diferencia
+      b.offset = (int8_t) db;
+    }
+  }
+  this->offsets_pref_.save(&this->auto_offsets_);
+  ESP_LOGI(TAG, "Baliza %d: corrección %+d dB", minor, db);
+}
+
+int CuboRoom::room_beacon() const {
+  if (this->logic_.room < 0)
+    return -1;
+  for (const Beacon &b : this->logic_.beacons) {
+    if (b.automatic && b.room == this->logic_.room)
+      return (int) b.minor;
+  }
+  return -1;
+}
+
+void CuboRoom::publish_room_beacon_() {
+  const int minor = this->room_beacon();
+  if (this->room_beacon_sensor_ == nullptr || minor == this->published_room_beacon_)
+    return;
+  this->published_room_beacon_ = minor;
+  this->room_beacon_sensor_->publish_state(minor >= 0 ? (float) minor : NAN);
 }
 
 const std::string &CuboRoom::room() const {
@@ -238,21 +311,55 @@ void CuboRoom::publish_beacons_(const std::string &prefix) {
   this->beacons_text_sensor_->publish_state(out);
 }
 
-void CuboRoom::learn(const std::string &room) {
+// "AA:BB:CC:DD:EE:FF", con ':' o '-' o sin separadores. Falso si no son 12 cifras hexadecimales.
+static bool parse_mac(const std::string &s, uint64_t *out) {
+  uint64_t v = 0;
+  int digits = 0;
+  for (char ch : s) {
+    if (ch == ':' || ch == '-' || ch == ' ')
+      continue;
+    int d;
+    if (ch >= '0' && ch <= '9')
+      d = ch - '0';
+    else if (ch >= 'a' && ch <= 'f')
+      d = ch - 'a' + 10;
+    else if (ch >= 'A' && ch <= 'F')
+      d = ch - 'A' + 10;
+    else
+      return false;
+    v = (v << 4) | (uint64_t) d;
+    digits++;
+  }
+  if (digits != 12)
+    return false;
+  *out = v;
+  return true;
+}
+
+void CuboRoom::learn(const std::string &room, const std::string &address) {
   const std::string name = trim(room);
+  this->learn_room_ = name;
   if (name.empty() || name.size() > ROOM_NAME_MAX) {
-    this->learn_room_ = name;
     this->fail_learn_("room name missing or longer than 24 characters");
     return;
   }
-  this->learn_room_ = name;
+  const std::string mac = trim(address);
+  this->learn_by_address_ = !mac.empty();
+  if (this->learn_by_address_ && !parse_mac(mac, &this->learn_address_)) {
+    this->fail_learn_("invalid MAC address");
+    return;
+  }
   for (Candidate &c : this->candidates_)
     c = Candidate();
   this->learning_ = true;
   this->learn_scan_end_ = this->scan_ms_ + LEARN_SCAN_MS;
   this->learn_deadline_ = millis() + LEARN_MAX_MS;
-  ESP_LOGI(TAG, "Aprendiendo la baliza de \"%s\": escucho %u s. El cubo tiene que estar al lado de la baliza.",
-           name.c_str(), (unsigned) (LEARN_SCAN_MS / 1000));
+  if (this->learn_by_address_)
+    ESP_LOGI(TAG, "Aprendiendo la baliza %s para \"%s\": escucho %u s.", mac.c_str(), name.c_str(),
+             (unsigned) (LEARN_SCAN_MS / 1000));
+  else
+    ESP_LOGI(TAG, "Aprendiendo la baliza de \"%s\": escucho %u s. El cubo tiene que estar al lado de la baliza.",
+             name.c_str(), (unsigned) (LEARN_SCAN_MS / 1000));
   this->publish_beacons_("Learning " + name + "... ");
 }
 
@@ -320,7 +427,7 @@ void CuboRoom::finish_learn_() {
     }
   }
   if (best == nullptr) {
-    this->fail_learn_("no beacon heard nearby");
+    this->fail_learn_(this->learn_by_address_ ? "that beacon was not heard" : "no beacon heard nearby");
     return;
   }
   const uint8_t room = this->room_index_(this->learn_room_);
@@ -403,9 +510,14 @@ void CuboRoom::clear_learned() {
 }
 
 void CuboRoom::setup() {
+  this->offsets_pref_ = global_preferences->make_preference<int8_t[MAX_AUTO_MINOR]>(fnv1_hash("cubo_room.offsets.v1"));
+  this->offsets_pref_.load(&this->auto_offsets_);
   this->load_learned_();
   this->publish_beacons_();
   if (rtc_magic == RTC_MAGIC) {
+    // La habitación era de una baliza automática: se vuelve a crear para poder retomarla.
+    if (this->auto_enabled_ && rtc_room_minor >= 0 && rtc_room_minor <= 0xFFFF)
+      this->add_auto_beacon_((uint16_t) rtc_room_minor);
     for (size_t i = 0; i < this->rooms_.size(); i++) {
       if (hash_name(this->rooms_[i]) == rtc_room_hash) {
         this->logic_.room = (int) i;
@@ -416,6 +528,7 @@ void CuboRoom::setup() {
   this->last_loop_ms_ = millis();
   if (this->room_text_sensor_ != nullptr)
     this->room_text_sensor_->publish_state(this->room());
+  this->publish_room_beacon_();
   if (this->logic_.room >= 0)
     ESP_LOGI(TAG, "Habitación al despertar: %s", this->room().c_str());
 }
@@ -435,6 +548,10 @@ void CuboRoom::dump_config() {
   }
   ESP_LOGCONFIG(TAG, "  Aprendidas: %u de %u; señal mínima para aprender %d dBm", (unsigned) this->learned_count_(),
                 (unsigned) MAX_LEARNED, (int) this->learn_min_rssi_);
+  if (this->auto_enabled_)
+    ESP_LOGCONFIG(TAG, "  Balizas automáticas: iBeacon %02x%02x%02x%02x major %u, la habitación es el minor",
+                  (unsigned) this->auto_uuid_[0], (unsigned) this->auto_uuid_[1], (unsigned) this->auto_uuid_[2],
+                  (unsigned) this->auto_uuid_[3], (unsigned) this->auto_major_);
   if (this->discovery_)
     ESP_LOGCONFIG(TAG, "  Descubrimiento: encendido (lista los aparatos BLE cercanos cada 10 s)");
 }
@@ -452,14 +569,33 @@ void CuboRoom::handle_scan_result_(const esp32_ble::BLEScanResult &r) {
     for (int i = 0; i < 6; i++)
       address = (address << 8) | r.bda[i];
     const size_t len = (size_t) r.adv_data_len + (size_t) r.scan_rsp_len;
-    const uint8_t *ib =
-        (this->any_ibeacon_ || this->discovery_ || this->learning_) ? find_ibeacon(r.ble_adv, len) : nullptr;
-    if (this->learning_ && r.rssi >= this->learn_min_rssi_)
-      this->note_candidate_(address, r.rssi, ib);
+    const uint8_t *ib = (this->any_ibeacon_ || this->auto_enabled_ || this->discovery_ || this->learning_)
+                            ? find_ibeacon(r.ble_adv, len)
+                            : nullptr;
+    if (this->learning_) {
+      if (this->learn_by_address_) {
+        if (address == this->learn_address_)
+          this->note_candidate_(address, r.rssi, nullptr);  // se guarda por MAC, aunque sea iBeacon
+      } else if (r.rssi >= this->learn_min_rssi_) {
+        // Dirección fija: pública o aleatoria estática (dos bits altos en 1). Las privadas, que
+        // cambian cada pocos minutos (celulares, relojes), solo valen si anuncian un iBeacon.
+        const bool fixed = r.ble_addr_type == BLE_ADDR_TYPE_PUBLIC || (r.bda[0] & 0xC0) == 0xC0;
+        if (fixed || ib != nullptr)
+          this->note_candidate_(address, r.rssi, ib);
+      }
+    }
 
+    // Un aparato aprendido por MAC es esa habitación aunque además emita la baliza automática.
+    bool by_mac = false;
+    for (const Beacon &b : this->logic_.beacons) {
+      if (b.by_mac && b.address == address)
+        by_mac = true;
+    }
     bool known = false;
     for (size_t i = 0; i < this->logic_.beacons.size(); i++) {
       const Beacon &b = this->logic_.beacons[i];
+      if (b.automatic && by_mac)
+        continue;
       bool match;
       if (b.by_mac) {
         match = b.address == address;
@@ -470,6 +606,15 @@ void CuboRoom::handle_scan_result_(const esp32_ble::BLEScanResult &r) {
       }
       if (match) {
         this->logic_.hit(i, r.rssi, this->scan_ms_);
+        known = true;
+      }
+    }
+    // Baliza HELUX que no está en la lista (ni aprendida por MAC): se agrega sola por su minor.
+    if (!known && this->auto_enabled_ && ib != nullptr && memcmp(ib, this->auto_uuid_, 16) == 0 &&
+        ((ib[16] << 8) | ib[17]) == this->auto_major_) {
+      const int i = this->add_auto_beacon_((uint16_t) ((ib[18] << 8) | ib[19]));
+      if (i >= 0) {
+        this->logic_.hit((size_t) i, r.rssi, this->scan_ms_);
         known = true;
       }
     }
@@ -523,6 +668,7 @@ void CuboRoom::publish_room_() {
   const std::string &name = this->room();
   if (this->logic_.room >= 0) {
     rtc_room_hash = hash_name(name);
+    rtc_room_minor = this->room_beacon();
     rtc_magic = RTC_MAGIC;
     const int c = this->logic_.current;
     ESP_LOGI(TAG, "Habitación: %s (%.0f dBm)", name.c_str(), c >= 0 ? this->logic_.beacons[c].rssi : NAN);
@@ -532,6 +678,7 @@ void CuboRoom::publish_room_() {
   }
   if (this->room_text_sensor_ != nullptr)
     this->room_text_sensor_->publish_state(name);
+  this->publish_room_beacon_();
   this->room_cb_.call(name);
 }
 

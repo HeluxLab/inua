@@ -148,6 +148,11 @@ void DRV2605::play(uint8_t effect) {
 void DRV2605::pulse(uint8_t pulses, float frequency_hz, uint8_t amplitude_pct) {
   if (this->is_failed() || pulses == 0)
     return;
+  if (amplitude_pct > 100)
+    amplitude_pct = 100;
+  amplitude_pct = (uint8_t) lroundf(amplitude_pct * this->max_amplitude_pct_ / 100.0f);
+  if (amplitude_pct == 0)
+    return;
   if (this->is_inhibited()) {
     ESP_LOGD(TAG, "Pulso omitido: bloqueo activo");
     return;
@@ -159,8 +164,6 @@ void DRV2605::pulse(uint8_t pulses, float frequency_hz, uint8_t amplitude_pct) {
   this->drive_cb_.call();
   if (frequency_hz <= 0.0f)
     frequency_hz = this->lra_frequency_hz_;
-  if (amplitude_pct > 100)
-    amplitude_pct = 100;
   const uint8_t amp = (uint8_t) ((amplitude_pct * 127 + 50) / 100);  // RTP con signo: 0–127
   const uint32_t half_us = (uint32_t) (500000.0f / frequency_hz);
 

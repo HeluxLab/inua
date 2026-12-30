@@ -14,6 +14,7 @@ MULTI_CONF = False
 CONF_BQ25896_ID = "bq25896_id"
 CONF_CHARGE_CURRENT = "charge_current"
 CONF_CHARGE_VOLTAGE = "charge_voltage"
+CONF_TERMINATION_CURRENT = "termination_current"
 CONF_INPUT_CURRENT_LIMIT = "input_current_limit"
 CONF_DISABLE_WATCHDOG = "disable_watchdog"
 CONF_BATTERY_EMPTY_VOLTAGE = "battery_empty_voltage"
@@ -35,6 +36,9 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_CHARGE_CURRENT, default=1024): cv.int_range(min=0, max=3008),
             # mV, 16 mV por paso desde 3840.
             cv.Optional(CONF_CHARGE_VOLTAGE, default=4208): cv.int_range(min=3840, max=4608),
+            # mA: la carga termina cuando la corriente cae por debajo de esto (64 a 1024, pasos de 64).
+            # El chip arranca en 256 mA, demasiado para celdas chicas: corta antes de llenarlas.
+            cv.Optional(CONF_TERMINATION_CURRENT, default=256): cv.int_range(min=64, max=1024),
             # mA, 50 mA por paso desde 100. 3250 = dejar que mande el pin ILIM.
             cv.Optional(CONF_INPUT_CURRENT_LIMIT, default=3250): cv.int_range(min=100, max=3250),
             cv.Optional(CONF_DISABLE_WATCHDOG, default=True): cv.boolean,
@@ -53,6 +57,7 @@ async def to_code(config):
     await i2c.register_i2c_device(var, config)
     cg.add(var.set_charge_current(config[CONF_CHARGE_CURRENT]))
     cg.add(var.set_charge_voltage(config[CONF_CHARGE_VOLTAGE]))
+    cg.add(var.set_termination_current(config[CONF_TERMINATION_CURRENT]))
     cg.add(var.set_input_current_limit_config(config[CONF_INPUT_CURRENT_LIMIT]))
     cg.add(var.set_disable_watchdog(config[CONF_DISABLE_WATCHDOG]))
     cg.add(var.set_battery_range(config[CONF_BATTERY_EMPTY_VOLTAGE], config[CONF_BATTERY_FULL_VOLTAGE]))

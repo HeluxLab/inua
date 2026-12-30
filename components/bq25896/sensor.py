@@ -6,8 +6,10 @@ from esphome.const import (
     CONF_BATTERY_VOLTAGE,
     DEVICE_CLASS_BATTERY,
     DEVICE_CLASS_CURRENT,
+    DEVICE_CLASS_TEMPERATURE,
     DEVICE_CLASS_VOLTAGE,
     STATE_CLASS_MEASUREMENT,
+    UNIT_CELSIUS,
     UNIT_MILLIAMP,
     UNIT_PERCENT,
     UNIT_VOLT,
@@ -20,6 +22,11 @@ DEPENDENCIES = ["bq25896"]
 CONF_SYSTEM_VOLTAGE = "system_voltage"
 CONF_VBUS_VOLTAGE = "vbus_voltage"
 CONF_CHARGE_CURRENT = "charge_current"
+CONF_TS_TEMPERATURE = "ts_temperature"
+CONF_TS_PULLUP = "pullup"
+CONF_TS_PARALLEL = "parallel"
+CONF_NTC_R25 = "ntc_r25"
+CONF_NTC_BETA = "ntc_beta"
 
 VOLT_SCHEMA = sensor.sensor_schema(
     unit_of_measurement=UNIT_VOLT,
@@ -39,6 +46,21 @@ CONFIG_SCHEMA = cv.Schema(
             device_class=DEVICE_CLASS_CURRENT,
             accuracy_decimals=0,
             state_class=STATE_CLASS_MEASUREMENT,
+        ),
+        # Temperatura de la NTC del pin TS, calculada del porcentaje TS/REGN que mide el ADC.
+        # Divisor: REGN - pullup - TS - (parallel || NTC) - GND. Valores de TI para una NTC de 10 kΩ.
+        cv.Optional(CONF_TS_TEMPERATURE): sensor.sensor_schema(
+            unit_of_measurement=UNIT_CELSIUS,
+            device_class=DEVICE_CLASS_TEMPERATURE,
+            accuracy_decimals=1,
+            state_class=STATE_CLASS_MEASUREMENT,
+        ).extend(
+            {
+                cv.Optional(CONF_TS_PULLUP, default=5230): cv.positive_float,
+                cv.Optional(CONF_TS_PARALLEL, default=30100): cv.positive_float,
+                cv.Optional(CONF_NTC_R25, default=10000): cv.positive_float,
+                cv.Optional(CONF_NTC_BETA, default=3380): cv.positive_float,
+            }
         ),
         cv.Optional(CONF_BATTERY_LEVEL): sensor.sensor_schema(
             unit_of_measurement=UNIT_PERCENT,
@@ -62,3 +84,11 @@ async def to_code(config):
         if key in config:
             sens = await sensor.new_sensor(config[key])
             cg.add(setter(sens))
+    if CONF_TS_TEMPERATURE in config:
+        conf = config[CONF_TS_TEMPERATURE]
+        sens = await sensor.new_sensor(conf)
+        cg.add(
+            hub.set_ts_temperature_sensor(
+                sens, conf[CONF_TS_PULLUP], conf[CONF_TS_PARALLEL], conf[CONF_NTC_R25], conf[CONF_NTC_BETA]
+            )
+        )

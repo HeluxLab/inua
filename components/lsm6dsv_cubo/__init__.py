@@ -10,6 +10,7 @@ import esphome.config_validation as cv
 from esphome import automation
 from esphome.components import i2c
 from esphome.const import CONF_ID, CONF_TRIGGER_ID
+import os
 
 DEPENDENCIES = ["i2c"]
 AUTO_LOAD = ["sensor", "binary_sensor", "text_sensor", "event"]
@@ -25,6 +26,7 @@ CONF_WAKE_THRESHOLD = "wake_threshold"
 CONF_WAKE_DURATION = "wake_duration"
 CONF_TAP_THRESHOLD = "tap_threshold"
 CONF_FACE_NAMES = "face_names"
+CONF_DOCK_FORWARD = "dock_forward"
 CONF_ON_ROTATE = "on_rotate"
 CONF_ON_SLIDE = "on_slide"
 CONF_ON_TAP = "on_tap"
@@ -32,6 +34,11 @@ CONF_ON_FACE = "on_face"
 CONF_ON_IDLE = "on_idle"
 CONF_ON_MOTION = "on_motion"
 CONF_TIMEOUT = "timeout"
+CONF_ULP_WAKE = "ulp_wake"
+CONF_SDA_PIN = "sda_pin"
+CONF_SCL_PIN = "scl_pin"
+CONF_PERIOD = "period"
+CONF_WAKE = "wake"
 
 lsm6dsv_cubo_ns = cg.esphome_ns.namespace("lsm6dsv_cubo")
 LSM6DSVCubo = lsm6dsv_cubo_ns.class_("LSM6DSVCubo", cg.PollingComponent, i2c.I2CDevice)
@@ -73,9 +80,25 @@ CONFIG_SCHEMA = (
             # mg de pendiente (media diferencia entre muestras consecutivas a 480 Hz) del golpe que
             # cuenta como toque, en pasos de 125 mg. 0 = sin toque: el chip queda a 60 Hz como antes.
             cv.Optional(CONF_TAP_THRESHOLD, default=500): cv.int_range(min=0, max=3875),
+            # Placas cuyo INT1 no llega al ESP32: el coprocesador ULP lee el wake-up del IMU por I2C
+            # (bit-bang en los pines del bus, que tienen que ser GPIO RTC) y despierta al ESP32.
+            cv.Optional(CONF_ULP_WAKE): cv.Schema(
+                {
+                    cv.Required(CONF_SDA_PIN): cv.int_range(min=0, max=21),
+                    cv.Required(CONF_SCL_PIN): cv.int_range(min=0, max=21),
+                    cv.Optional(CONF_PERIOD, default="100ms"): cv.All(
+                        cv.positive_time_period_milliseconds,
+                        cv.Range(min=cv.TimePeriod(milliseconds=20), max=cv.TimePeriod(seconds=5)),
+                    ),
+                    # false: el vigía lee el IMU igual pero no despierta al ESP32 (medir consumo).
+                    cv.Optional(CONF_WAKE, default=True): cv.boolean,
+                }
+            ),
             cv.Optional(CONF_FACE_NAMES, default=DEFAULT_FACE_NAMES): cv.All(
                 cv.ensure_list(cv.string), cv.Length(min=6, max=6)
             ),
+            # Grados (horario) entre el "adelante" de fábrica de la cara de arriba y el frente del dock.
+            cv.Optional(CONF_DOCK_FORWARD, default=0.0): cv.float_range(min=-180.0, max=180.0),
             cv.Optional(CONF_ON_ROTATE): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(RotateTrigger)}
             ),
@@ -114,8 +137,35 @@ async def to_code(config):
     cg.add(var.set_wake_threshold(config[CONF_WAKE_THRESHOLD]))
     cg.add(var.set_wake_duration(config[CONF_WAKE_DURATION]))
     cg.add(var.set_tap_threshold(config[CONF_TAP_THRESHOLD]))
+    cg.add(var.set_dock_forward(config[CONF_DOCK_FORWARD]))
     for i, name in enumerate(config[CONF_FACE_NAMES]):
         cg.add(var.set_face_name(i, name))
+
+    if ulp := config.get(CONF_ULP_WAKE):
+        from esphome.components.esp32 import (
+            add_idf_component,
+            add_idf_sdkconfig_option,
+            include_builtin_idf_component,
+        )
+
+        include_builtin_idf_component("ulp")
+        add_idf_sdkconfig_option("CONFIG_ULP_COPROC_ENABLED", True)
+        add_idf_sdkconfig_option("CONFIG_ULP_COPROC_TYPE_RISCV", True)
+        add_idf_sdkconfig_option("CONFIG_ULP_COPROC_RESERVE_MEM", 4096)
+        # El programa del ULP vive en idf_components/cubo_ulp, al lado de components/.
+        path = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "idf_components", "cubo_ulp")
+        )
+        add_idf_component(name="cubo_ulp", path=path.replace("\\", "/"))
+        cg.add_define("USE_CUBO_ULP")
+        cg.add(
+            var.set_ulp_wake(
+                ulp[CONF_SDA_PIN],
+                ulp[CONF_SCL_PIN],
+                ulp[CONF_PERIOD].total_milliseconds,
+                ulp[CONF_WAKE],
+            )
+        )
 
     for conf in config.get(CONF_ON_ROTATE, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)

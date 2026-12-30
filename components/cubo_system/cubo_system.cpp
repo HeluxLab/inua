@@ -5,6 +5,9 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_sleep.h"
+#ifdef USE_WIFI
+#include "esp_wifi.h"
+#endif
 #endif
 #ifdef USE_ESP32_VARIANT_ESP32S3
 #include "soc/usb_serial_jtag_struct.h"
@@ -17,8 +20,21 @@ static const char *const TAG = "cubo_system";
 
 void CuboSystem::setup() {
 #ifdef USE_ESP32
+  // Al despertar los pines siguen retenidos como se durmieron: SD_MODE en 0 dejaba el
+  // amplificador apagado, el reloj de los micrófonos quieto y ALRT en modo RTC.
+  // Se sueltan antes de que el resto de los componentes los configure (prioridad alta).
+  gpio_deep_sleep_hold_dis();
+  for (uint8_t p : this->hold_low_pins_)
+    gpio_hold_dis((gpio_num_t) p);
+  if (this->low_battery_pin_ >= 0 && rtc_gpio_is_valid_gpio((gpio_num_t) this->low_battery_pin_))
+    rtc_gpio_deinit((gpio_num_t) this->low_battery_pin_);
+  for (uint8_t p : this->isolate_pins_) {
+    rtc_gpio_hold_dis((gpio_num_t) p);
+    rtc_gpio_deinit((gpio_num_t) p);
+  }
   switch (esp_sleep_get_wakeup_cause()) {
     case ESP_SLEEP_WAKEUP_EXT0:
+    case ESP_SLEEP_WAKEUP_ULP:  // vigía ULP: el IMU marcó movimiento
       this->wake_cause_ = "motion";
       break;
     case ESP_SLEEP_WAKEUP_EXT1: {
@@ -72,12 +88,21 @@ void CuboSystem::prepare_sleep() {
   for (uint8_t p : this->hold_low_pins_) {
     auto pin = (gpio_num_t) p;
     gpio_reset_pin(pin);
+    // gpio_reset_pin() prende el pull-up interno (~45 kΩ): contra la salida en 0 son ~73 µA por pin
+    // durante todo el sueño. Medido 2026-12-06: tres pines, unos 220 µA de los 350 µA dormido.
+    gpio_pullup_dis(pin);
+    gpio_pulldown_dis(pin);
     gpio_set_direction(pin, GPIO_MODE_OUTPUT);
     gpio_set_level(pin, 0);
     gpio_hold_en(pin);
   }
   if (!this->hold_low_pins_.empty())
     gpio_deep_sleep_hold_en();
+  // Pines al aire (2026-12-06): sin entrada, salida ni pulls durante el sueño (rtc_gpio_isolate).
+  for (uint8_t p : this->isolate_pins_) {
+    if (rtc_gpio_is_valid_gpio((gpio_num_t) p))
+      rtc_gpio_isolate((gpio_num_t) p);
+  }
   if (this->low_battery_pin_ >= 0) {
     // ALRT es open-drain sin pull-up externo: pull-up del dominio RTC, que solo sigue activo
     // en deep sleep si ese dominio queda alimentado (cuesta ~1 µA).
@@ -88,7 +113,19 @@ void CuboSystem::prepare_sleep() {
     rtc_gpio_pullup_en(pin);
     esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
   }
-  ESP_LOGI(TAG, "pines retenidos en bajo para deep sleep: %u", (unsigned) this->hold_low_pins_.size());
+  ESP_LOGI(TAG, "pines retenidos en bajo para deep sleep: %u, aislados: %u", (unsigned) this->hold_low_pins_.size(),
+           (unsigned) this->isolate_pins_.size());
+#endif
+}
+
+void CuboSystem::on_powerdown() {
+#if defined(USE_ESP32) && defined(USE_WIFI)
+  wifi_ap_record_t ap;
+  if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK)
+    return;  // no está conectado
+  if (esp_wifi_disconnect() == ESP_OK)
+    delay(20);  // el aviso lo manda la tarea del Wi-Fi: hay que darle tiempo a salir
+  esp_wifi_stop();
 #endif
 }
 

@@ -32,8 +32,12 @@ CONF_UNKNOWN_ROOM = "unknown_room"
 CONF_DISCOVERY = "discovery"
 CONF_ON_ROOM = "on_room"
 CONF_LEARN_MIN_RSSI = "learn_min_rssi"
+CONF_ADDRESS = "address"
 CONF_ON_LEARNED = "on_learned"
 CONF_ON_LEARN_FAILED = "on_learn_failed"
+CONF_AUTO_IBEACON = "auto_ibeacon"
+CONF_UUID = "uuid"
+CONF_MAJOR = "major"
 
 MAX_BEACONS = 24
 
@@ -100,6 +104,15 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_UNKNOWN_ROOM, default=""): cv.string,
             # Escribe en el log, cada 10 s, los aparatos BLE cercanos que no están en la lista.
             cv.Optional(CONF_DISCOVERY, default=False): cv.boolean,
+            # Balizas que se reconocen solas, sin aprenderlas: cualquier iBeacon con este UUID y major
+            # es una habitación, y su minor dice cuál. Lo emiten los radares HELUX. Cada minor nuevo
+            # se agrega como habitación "Beacon <minor>"; el sensor `room_beacon` publica el minor.
+            cv.Optional(CONF_AUTO_IBEACON): cv.Schema(
+                {
+                    cv.Required(CONF_UUID): cv.uuid,
+                    cv.Required(CONF_MAJOR): cv.uint16_t,
+                }
+            ),
             cv.Optional(CONF_ON_ROOM): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(RoomTrigger)}
             ),
@@ -151,6 +164,16 @@ async def to_code(config):
                 )
             )
 
+    if auto := config.get(CONF_AUTO_IBEACON):
+        value = auto[CONF_UUID].int
+        cg.add(
+            var.set_auto_ibeacon(
+                cg.RawExpression("0x%016XULL" % (value >> 64)),
+                cg.RawExpression("0x%016XULL" % (value & 0xFFFFFFFFFFFFFFFF)),
+                auto[CONF_MAJOR],
+            )
+        )
+
     for conf in config.get(CONF_ON_ROOM, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
         await automation.build_automation(trigger, [(cg.std_string, "room")], conf)
@@ -179,12 +202,28 @@ ROOM_ACTION_SCHEMA = cv.maybe_simple_value(
 )
 
 
-@automation.register_action("cubo_room.learn", LearnAction, ROOM_ACTION_SCHEMA, synchronous=True)
+LEARN_ACTION_SCHEMA = cv.maybe_simple_value(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(CuboRoom),
+            cv.Required(CONF_ROOM): cv.templatable(cv.string),
+            # MAC de la baliza a aprender. Vacío = la más fuerte de las cercanas con dirección fija.
+            cv.Optional(CONF_ADDRESS): cv.templatable(cv.string),
+        }
+    ),
+    key=CONF_ROOM,
+)
+
+
+@automation.register_action("cubo_room.learn", LearnAction, LEARN_ACTION_SCHEMA, synchronous=True)
 async def learn_to_code(config, action_id, template_arg, args):
     paren = await cg.get_variable(config[CONF_ID])
     var = cg.new_Pvariable(action_id, template_arg, paren)
     template_ = await cg.templatable(config[CONF_ROOM], args, cg.std_string)
     cg.add(var.set_room(template_))
+    if CONF_ADDRESS in config:
+        template_ = await cg.templatable(config[CONF_ADDRESS], args, cg.std_string)
+        cg.add(var.set_address(template_))
     return var
 
 

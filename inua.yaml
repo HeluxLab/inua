@@ -7,7 +7,7 @@
 #
 #  Hardware (PCB1 rev 2026-10-30):
 #    IO4  TRIG   DRV2605L IN/TRIG (no se usa; se baja y retiene al dormir)
-#    IO5  WAKE   LSM6DSV16X INT1 -> despertador ext0 (nivel alto, latcheado)
+#    IO5  WAKE   LSM6DSV16X INT1 (no se usa: del movimiento avisa el ULP por I2C)
 #    IO6  INT    BQ25896 INT (open-drain, R7 10k a 3V3) -> despertador ext1 (dock)
 #    IO7  CE     BQ25896 CE (R8 10k a GND: carga habilitada; no se toca)
 #    IO8  SDA    IO9 SCL   bus I2C: MAX17048 0x36, DRV2605L 0x5A, LSM6DSV16X 0x6A, BQ25896 0x6B
@@ -22,13 +22,13 @@
 #    - Arranca al recibir alimentación. Si está en el dock (5 V presente) o enchufado
 #      a una PC, no duerme nunca: respuesta instantánea.
 #    - A batería: tras `idle_timeout` sin movimiento arma el wake-up del LSM6DSV16X,
-#      retiene los pines del audio en bajo y entra en deep sleep (~80 µA en total).
-#      Se despierta al tocarlo (INT1 del LSM6DSV16X), al apoyarlo en el dock (INT del
+#      retiene los pines del audio en bajo y entra en deep sleep (125 µA medidos).
+#      Se despierta al levantarlo (el ULP lee el LSM6DSV16X), al apoyarlo en el dock (INT del
 #      cargador), cada 6 h por timer (solo para re-armar el sensor) o por batería baja
 #      (ALRT del medidor al cruzar el 5 %): en ese caso pasa a ship mode y protege la celda.
 #    - Gestos: la cara que queda arriba elige la función; girar como perilla manda
 #      rotate_cw / rotate_ccw cada `step_degrees`; un empujón corto manda slide_*
-#      en los ejes del propio cubo; un golpe suave en la cara de arriba manda tap.
+#      (forward, back, left, right, iguales en todas las caras); un golpe suave en la cara de arriba manda tap.
 #      Todo sale como entidad "event" hacia HA.
 #    - Habitación: mientras está despierto escucha las balizas BLE de la casa (teclas HELUX,
 #      etiquetas iBeacon o cualquier aparato BLE fijo) y publica en qué habitación está, para
@@ -46,19 +46,17 @@
 substitutions:
   name: cubo
   friendly_name: Cubo
-  # Nombres de fábrica de las 6 caras, en el orden fijo de ejes del LSM6DSV16X: +X, -X, +Y, -Y,
-  # +Z, -Z (Face 1 a Face 6). Son solo el valor inicial: cada nombre se cambia desde Home
-  # Assistant (entidades "Face 1" a "Face 6") y queda guardado en el cubo, sin recompilar.
-  face_x_plus: "Music"
-  face_x_minus: "Blinds"
-  face_y_plus: "Climate"
-  face_y_minus: "Lights"
-  face_z_plus: "Assistant"
-  face_z_minus: "Rest"
+  # Las caras van por el número grabado: 1 = -X, 2 = -Y, 3 = +X, 4 = +Y, 5 = -Z, 6 = +Z del
+  # LSM6DSV16X. El cubo publica cuál está arriba ("Face Number"); qué hace cada una y cómo se llama
+  # lo decide la integración Inua (o tus automatizaciones), no el cubo.
   # Cara que arranca el asistente de voz al quedar arriba: None | Face 1 ... Face 6.
   # También es solo el valor inicial: se cambia con la entidad "Assistant Face".
-  assistant_face: "Face 5"
-  idle_timeout: 20s
+  assistant_face: "Face 6"   # +Z, la del asistente de fábrica
+  # Segundos quieto hasta dormir. Cada segundo despierto gasta lo que unos 10 minutos dormido.
+  # 2026-12-06: se probó 10 s y quedaba corto para usarlo; vuelve a 20 s.
+  # 2026-12-26: 10 s de nuevo, para bajar el consumo (con el filtro de despertar en
+  # el ULP lo que más gasta es el tiempo despierto en cada uso).
+  idle_timeout: 10s
   haptic_motor: reactor      # reactor = Alps AFT14A903A (pulsos unipolares) | erm | lra
   haptic_frequency: 160Hz    # resonancias del AFT14A903A: 160 Hz (3 G) o 320 Hz (2,3 G, más seco)
   wake_word_model: okay_nabu # okay_nabu | hey_jarvis | hey_mycroft (modelos incluidos en ESPHome)
@@ -81,11 +79,22 @@ esphome:
               - script.execute: low_battery_shutdown
     - priority: 250          # ya están los periféricos, todavía no el Wi-Fi
       then:
+        - script.execute: room_scan
+        # Háptico: potencia y frecuencia guardadas desde HA.
+        - lambda: |-
+            id(haptic).set_max_amplitude(id(haptic_strength).state);
+            id(imu).set_step_degrees(id(knob_step_n).state);
+            id(imu).set_slide_threshold(id(slide_threshold_n).state);
+            id(imu).set_tap_threshold((uint16_t) id(tap_threshold_n).state);
+            auto f = id(haptic_freq_sel).active_index();
+            id(haptic).set_lra_frequency(f.has_value() && *f == 1 ? 320.0f : 160.0f);
         - if:
             condition:
-              lambda: 'return std::string(id(sys).wake_cause()) == "motion";'
+              lambda: |-
+                const std::string c = id(sys).wake_cause();
+                return c == "motion" || c == "dock";
             then:
-              - drv2605.pulse: {pulses: 1, amplitude: 60}   # toque suave: "te escuché, estoy despierto"
+              - drv2605.pulse: {pulses: 1, amplitude: 60}   # toque suave: "estoy despierto"
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -97,6 +106,17 @@ esp32:
   cpu_frequency: 240MHz
   framework:
     type: esp-idf
+    sdkconfig_options:
+      # Al despertar del deep sleep el bootloader no vuelve a verificar la imagen (sha256 de casi
+      # 2 MB): arranca antes en cada uso. La imagen se verifica igual en cada arranque normal y
+      # después de una OTA (ESPHome reinicia, no duerme).
+      CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP: y
+
+# Los ajustes que se cambian desde HA (umbrales, háptico, caras) se escriben a la flash al segundo,
+# no cada 60 s (valor por defecto): si el cubo se reinicia por cualquier motivo antes de dormir, no
+# se pierden.
+preferences:
+  flash_write_interval: 1s
 
 psram:
   id: psram_cfg
@@ -115,8 +135,32 @@ logger:
 
 api:
   id: api_server
+  # 2026-12-11: en el dock el cubo perdió la red 8 minutos sin darse cuenta (seguía andando, vibraba,
+  # pero no respondía ni al ping). Con el valor por defecto, 15 min sin Home Assistant, recién ahí
+  # se reiniciaba. Con 3 min se recupera solo; a batería duerme mucho antes y no aplica.
+  reboot_timeout: 3min
+  # Margen de cupos (por defecto 5): Home Assistant, un log abierto y reintentos sueltos.
+  max_connections: 8
   actions:
+    # Desde HA: esphome.<nombre>_haptic con pattern = cualquiera de las opciones de los selectores
+    # "Haptic ..." (Off, Light, ..., "Pulsing Strong (52)"), escrita igual.
     - action: haptic
+      variables:
+        pattern: string
+      then:
+        - script.execute:
+            id: haptic_play
+            pattern: !lambda |-
+              static const char *const P[] = {"Off", "Light", "Medium", "Click", "Double click", "Triple click",
+                                              "Transition Click (58)", "Strong Click (1)", "Sharp Click (4)",
+                                              "Double Click (10)", "Strong Click 1 (17)",
+                                              "Long Double Sharp Tick (44)", "Pulsing Strong (52)"};
+              for (int i = 0; i < 13; i++)
+                if (pattern == P[i])
+                  return i;
+              return 3;
+    # Efecto de la ROM del DRV2605L (1–123), para probar. Con el motor Alps no todos se sienten.
+    - action: haptic_effect
       variables:
         effect: int
       then:
@@ -132,8 +176,30 @@ api:
       variables:
         room: string
       then:
+        - script.execute: room_scan  # aprender necesita el escáner andando
+        - delay: 500ms
         - cubo_room.learn:
             room: !lambda 'return room;'
+    # Aprende esa baliza en particular (MAC "AA:BB:CC:DD:EE:FF") para la habitación, a la distancia
+    # que esté: no hace falta acercar el cubo. Lo usa la integración Inua para elegir de una lista.
+    - action: learn_beacon_address
+      variables:
+        room: string
+        address: string
+      then:
+        - script.execute: room_scan  # aprender necesita el escáner andando
+        - delay: 500ms
+        - cubo_room.learn:
+            room: !lambda 'return room;'
+            address: !lambda 'return address;'
+    # Corrección en dB de una baliza HELUX por su número (minor): positivo = gana más fácil.
+    # Queda guardada en el cubo. La manda la integración Inua desde "Ambientes por baliza".
+    - action: set_beacon_offset
+      variables:
+        minor: int
+        offset: int
+      then:
+        - lambda: 'id(room).set_auto_offset(minor, offset);'
     # Olvida las balizas aprendidas de esa habitación.
     - action: forget_beacons
       variables:
@@ -183,42 +249,67 @@ cubo_system:
   id: sys
   hold_low_pins: [13, 14, 4]   # SD_MODE, CLK mics, TRIG: en 0 durante el sueño (números de GPIO)
   low_battery_pin: 17          # ALRT del MAX17048: pull-up interno al dormir, causa "low battery"
+  # GPIO5 no se usa: del movimiento avisa el coprocesador ULP. Se aísla durante el sueño.
+  isolate_pins: [5]
 
 lsm6dsv_cubo:
   id: imu
   address: 0x6A              # SA0 a GND; 0x6B es el cargador
   update_interval: 20ms
-  step_degrees: 15           # grados por "clic" de perilla
+  step_degrees: 15           # grados por "clic" de perilla (ajustable desde HA: Knob Step)
   rotation_deadband: 6       # dps: por debajo no se integra (deriva del giróscopo)
-  slide_threshold: 3.0       # m/s² del empujón que cuenta como deslizamiento
+  slide_threshold: 1.0       # m/s² del empujón que cuenta como deslizamiento (ajustable desde HA: Slide Threshold)
   idle_timeout: ${idle_timeout}
   idle_timeout_timer_wake: 3s
   wake_threshold: 80         # mg de pendiente (wake-up) que despierta al cubo; pasos de 7,8 mg
   wake_duration: 2           # muestras consecutivas a 15 Hz por encima del umbral
-  tap_threshold: 500         # mg del golpe en la cara de arriba que cuenta como toque; pasos de 125 mg; 0 = sin toque
-  face_names:
-    - ${face_x_plus}
-    - ${face_x_minus}
-    - ${face_y_plus}
-    - ${face_y_minus}
-    - ${face_z_plus}
-    - ${face_z_minus}
+  # Dormido, el coprocesador ULP lee el wake-up del IMU por el mismo bus I2C y despierta al ESP32.
+  ulp_wake:
+    sda_pin: 8
+    scl_pin: 9
+    period: 100ms
+  tap_threshold: 500         # mg del golpe que cuenta como toque; pasos de 125 mg; 0 = sin toque (ajustable desde HA: Tap Threshold)
+  dock_forward: 0            # grados horarios entre el "adelante" de fábrica (-Y con la cara 5 arriba) y el frente del dock
+  face_names:                # solo para el log, en el orden del sensor (+X, -X, +Y, -Y, +Z, -Z)
+    - "Face 3"
+    - "Face 1"
+    - "Face 4"
+    - "Face 2"
+    - "Face 6"
+    - "Face 5"
+  # Patrón de vibración de cada gesto: se elige desde HA con los selectores "Haptic ...".
   on_rotate:
-    - drv2605.pulse: 1       # un pulso = tick por cada paso
+    - script.execute: {id: haptic_play, pattern: !lambda 'return (int) id(hap_rotate_sel).active_index().value_or(1);'}
   on_slide:
-    - drv2605.pulse: 2       # dos pulsos: deslizamiento
+    - script.execute: {id: haptic_play, pattern: !lambda 'return (int) id(hap_slide_sel).active_index().value_or(2);'}
   on_tap:
-    - drv2605.pulse: 1       # un pulso: toque
+    - script.execute: {id: haptic_play, pattern: !lambda 'return (int) id(hap_tap_sel).active_index().value_or(1);'}
   on_face:
-    - drv2605.pulse: 3       # clic completo (3 pulsos, el nominal de Alps): cambio de cara
+    - script.execute: {id: haptic_play, pattern: !lambda 'return (int) id(hap_face_sel).active_index().value_or(3);'}
+    # Número grabado de la cara de arriba: es lo único que el cubo informa de las caras; qué hace
+    # cada una lo decide la integración Inua. Índice del sensor (+X, -X, +Y, -Y, +Z, -Z) -> número grabado.
+    - lambda: |-
+        static const int GRABADO[] = {3, 1, 4, 2, 6, 5};
+        if (face >= 0 && face < 6)
+          id(face_number).publish_state(GRABADO[face]);
     - if:
         condition:
-          # Por número de cara y no por nombre: renombrar una cara no cambia cuál es la del asistente.
+          # La cara del asistente es el único ajuste de caras guardado en el cubo.
           lambda: |-
             auto sel = id(assistant_face_sel).active_index();
-            return sel.has_value() && (int) *sel == face + 1;
+            // índice del sensor (+X, -X, +Y, -Y, +Z, -Z) -> número grabado en la cara
+            static const int GRABADO[] = {3, 1, 4, 2, 6, 5};
+            return sel.has_value() && face >= 0 && face < 6 && (int) *sel == GRABADO[face];
         then:
           - delay: 400ms
+          # Si lo despertó poner la cara, Home Assistant todavía no se conectó: sin esperar, el
+          # asistente fallaba con "No API client connected" (2026-12-06).
+          # `api.connected` no alcanza: se cumple al abrir la conexión, antes de que HA se suscriba
+          # al asistente. Se espera la suscripción del asistente mismo.
+          - wait_until:
+              condition:
+                lambda: 'return id(va).get_api_connection() != nullptr;'
+              timeout: 10s
           - voice_assistant.start:
         else:
           - if:
@@ -233,8 +324,9 @@ bq25896:
   id: charger
   address: 0x6B
   update_interval: 10s
-  charge_current: 1024       # mA; ajustar a la celda (0,5–1 C). El pin ILIM limita la entrada a 1,36 A.
+  charge_current: 512        # mA; celda de 800 mAh: 0,64 C (rango sano 0,5–1 C). Pasos de 64 mA. El pin ILIM limita la entrada a 1,36 A.
   charge_voltage: 4208       # mV
+  termination_current: 64    # mA: fin de carga a C/12. Con los 256 de fábrica cortaba cerca del 90 %.
   input_current_limit: 3250  # registro al máximo: manda el pin ILIM
   battery_empty_voltage: 3300
   battery_full_voltage: 4150
@@ -276,7 +368,7 @@ esp32_ble_tracker:
     interval: 160ms          # escucha 40 ms de cada 160: el 25 % del tiempo de radio; el resto es del Wi-Fi
     window: 40ms
     active: false            # solo escucha; no interroga a las balizas
-    continuous: true
+    continuous: false        # lo prende y lo apaga el script room_scan
 
 cubo_room:
   id: room
@@ -285,10 +377,17 @@ cubo_room:
   timeout: 30s               # tiempo de escaneo sin oírla para dar una baliza por perdida
   settle_time: 3s            # al arrancar junta lecturas este tiempo antes de decidir
   discovery: false           # true: lista en el log los aparatos BLE cercanos cada 10 s (para diagnóstico)
-  # Las balizas se aprenden con el cubo andando, sin recompilar: se apoya el cubo al lado de la
-  # baliza, se escribe la habitación en "Room to Learn" y se toca "Learn Beacon".
+  # Las balizas se aprenden con el cubo andando, sin recompilar: se escribe la habitación en
+  # "Room to Learn", la MAC de la baliza en "Beacon MAC to Learn" y se toca "Learn Beacon". Sin MAC
+  # aprende la más fuerte de las que están al lado del cubo (celulares y relojes no cuentan).
   # Quedan guardadas en el cubo (hasta 12). El nombre tiene que ser el del área en Home Assistant.
   learn_min_rssi: -65        # dBm mínimos para aceptar un aparato al aprender: tiene que estar al lado
+  # Balizas HELUX: los radares emiten este iBeacon y el minor es el número
+  # de ambiente. Se reconocen solas, sin aprender; el sensor "Room Beacon" publica
+  # el minor y la integración Inua lo pasa a un área. Una baliza aprendida por MAC más fuerte gana.
+  auto_ibeacon:
+    uuid: "93ca375c-f277-4553-8dae-7eae34fe9ab1"
+    major: 2
   on_learned:
     - drv2605.pulse: 2       # dos pulsos: baliza aprendida
   on_learn_failed:
@@ -435,9 +534,8 @@ voice_assistant:
 # ----------------------------------------------------------------------------
 deep_sleep:
   id: ds
-  wakeup_pin:
-    number: GPIO5            # LSM6DSV16X INT1, activo alto, latcheado
-  wakeup_pin_mode: IGNORE    # si INT quedó alto, despierta al instante y lo limpia en el arranque
+  # Sin ext0 en GPIO5: el movimiento lo detecta el vigía ULP (lsm6dsv_cubo: ulp_wake). En una placa con INT1 conectado:
+  # wakeup_pin: {number: GPIO5} y wakeup_pin_mode: IGNORE, y sacar el 5 de cubo_system: isolate_pins.
   esp32_ext1_wakeup:
     pins:
       - number: GPIO6        # BQ25896 INT: pulso bajo al apoyarlo en el dock
@@ -447,7 +545,145 @@ deep_sleep:
     mode: ANY_LOW              # en ESP32-S3 el modo ext1 de nivel bajo es ANY_LOW
   sleep_duration: 6h         # despertar de mantenimiento: re-arma el LSM6DSV16X y vuelve a dormir
 
+# Hora desde Home Assistant (sin servidor NTP aparte): la usa "Battery Time to Empty".
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# Referencia de descarga para "Battery Time to Empty": se escribe al salir del dock y al entrar.
+globals:
+  - id: tte_ref_soc
+    type: float
+    restore_value: true
+    initial_value: '-1'
+  - id: tte_ref_time
+    type: uint32_t
+    restore_value: true
+    initial_value: '0'
+  # Descarga promedio (%/h) del tramo anterior: da un valor apenas sale del dock, hasta que el
+  # tramo nuevo junta 6 h y 1 %. Se guarda solo al entrar al dock.
+  - id: tte_last_rate
+    type: float
+    restore_value: true
+    initial_value: '0'
+  - id: tte_seg_rate
+    type: float
+    restore_value: false
+    initial_value: '0'
+  # Corrección del % de batería (ver el sensor "Battery"). El tope arranca en 93 % del medidor,
+  # lo que marcó la celda llena y asentada el 2026-12-12, y se afina solo en cada carga completa.
+  - id: soc_top
+    type: float
+    restore_value: true
+    initial_value: '93.0'
+  - id: soc_shown              # último % mostrado: a batería no sube
+    type: float
+    restore_value: true
+    initial_value: '-1'
+  - id: soc_learn_t            # hora de salida del dock con carga completa; 0 = nada que aprender
+    type: uint32_t
+    restore_value: true
+    initial_value: '0'
+  - id: soc_awake_s            # segundos despierto desde esa salida
+    type: uint32_t
+    restore_value: true
+    initial_value: '0'
+
 script:
+  # Referencia de descarga: % y hora al salir del dock, guardados en la flash (sobreviven al sueño).
+  - id: update_time_to_empty
+    mode: single
+    then:
+      - lambda: |-
+          if (id(docked).state) {
+            if (id(tte_ref_soc) >= 0) {
+              id(tte_ref_soc) = -1;          // en el dock: el próximo tramo de descarga empieza de nuevo
+              id(tte_ref_time) = 0;
+            }
+            if (id(tte_seg_rate) > 0) {
+              id(tte_last_rate) = id(tte_seg_rate);   // queda para estimar el próximo tramo
+              id(tte_seg_rate) = 0;
+            }
+            id(battery_time_to_empty).publish_state(NAN);
+            return;
+          }
+          auto t = id(ha_time).now();
+          const float soc = id(battery_level).state;
+          if (!t.is_valid() || std::isnan(soc))
+            return;
+          const uint32_t now = (uint32_t) t.timestamp;
+          if (id(tte_ref_soc) < 0 || now < id(tte_ref_time)) {
+            id(tte_ref_soc) = soc;
+            id(tte_ref_time) = now;
+            ESP_LOGI("batería", "referencia de descarga: %.1f %%", soc);
+          }
+          const float dt_h = (now - id(tte_ref_time)) / 3600.0f;
+          const float drop = id(tte_ref_soc) - soc;
+          if (dt_h < 6.0f || drop < 1.0f) {
+            // Tramo nuevo todavía corto: se usa la descarga del tramo anterior, si la hay.
+            const float last = id(tte_last_rate);
+            id(battery_time_to_empty).publish_state(last > 0 ? std::max(0.0f, soc - 5.0f) / last : NAN);
+            return;
+          }
+          const float rate = drop / dt_h;   // %/h promedio, sueño incluido
+          id(tte_seg_rate) = rate;
+          const float h = std::max(0.0f, soc - 5.0f) / rate;   // a 5 % pasa a ship mode
+          ESP_LOGI("batería", "descarga promedio %.3f %%/h en %.0f h: quedan %.0f h", rate, dt_h, h);
+          id(battery_time_to_empty).publish_state(h);
+  # Patrones del háptico. 0 Off, 1 Light (1 pulso), 2 Medium (2), 3 Click (3, el nominal de Alps),
+  # 4 Double click, 5 Triple click. Nunca más de 3 pulsos seguidos: el reactor no admite zumbidos.
+  # 6 a 12: efectos de la ROM del DRV2605L elegidos a mano (58, 1, 4, 10, 17, 44, 52). Estos no
+  # usan Haptic Strength (la fuerza es la del efecto), salvo en 0 %, que apaga todo.
+  - id: haptic_play
+    mode: parallel
+    max_runs: 3
+    parameters:
+      pattern: int
+    then:
+      - lambda: |-
+          static const uint8_t N[] = {0, 1, 2, 3, 3, 3};
+          static const uint8_t ROM[] = {58, 1, 4, 10, 17, 44, 52};
+          if (pattern > 0 && pattern < 6)
+            id(haptic).pulse(N[pattern], 0, 100);
+          else if (pattern >= 6 && pattern < 13 && id(haptic_strength).state > 0)
+            id(haptic).play(ROM[pattern - 6]);
+      - if:
+          condition:
+            lambda: 'return pattern >= 4 && pattern <= 5;'
+          then:
+            - delay: 120ms
+            - lambda: 'id(haptic).pulse(3, 0, 100);'
+      - if:
+          condition:
+            lambda: 'return pattern == 5;'
+          then:
+            - delay: 120ms
+            - lambda: 'id(haptic).pulse(3, 0, 100);'
+  # Balizas (2026-12-06): a batería escucha solo hasta decidir la habitación y apaga el escáner,
+  # que es radio prendida el 25 % del tiempo. Vuelve a escuchar al apoyarlo después de llevarlo en
+  # la mano (puede haber cambiado de cuarto), al aprender una baliza y al entrar al dock.
+  # La decisión inicial pide 3 s de escucha (settle_time) y un cambio de cuarto 1,5 s más.
+  # Al despertar espera a que conecte el Wi-Fi, que usa la misma antena (2026-12-26). Tope de 3 s, para
+  # que sin red igual decida la habitación.
+  - id: room_scan
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            wifi.connected:
+          timeout: 3s
+      - esp32_ble_tracker.start_scan:
+          continuous: true
+      - delay: 300ms
+      - esp32_ble_tracker.start_scan:   # por si estaba terminando de parar
+          continuous: true
+      - delay: 8s
+      - wait_until:
+          condition:
+            lambda: 'return !id(room).is_learning();'
+      # En el dock también se apaga: así el Bluetooth no le saca tiempo de radio al Wi-Fi.
+      - logger.log: "Balizas: habitación decidida, apago el escáner"
+      - esp32_ble_tracker.stop_scan:
   - id: go_to_sleep
     mode: single
     then:
@@ -469,6 +705,8 @@ script:
             - logger.log: "No duermo: dock / USB / modo OTA / sin Wi-Fi cargado / asistente o audio activo"
           else:
             - logger.log: "A dormir"
+            # Tiempo despierto desde la última carga completa: decide si se aprende el tope del %.
+            - lambda: 'if (id(soc_learn_t) != 0) id(soc_awake_s) += millis() / 1000;'
             - micro_wake_word.stop:
             - voice_assistant.stop:
             - media_player.stop: mp
@@ -476,6 +714,48 @@ script:
             - drv2605.standby: haptic
             - bq25896.prepare_sleep: charger
             - cubo_system.prepare_sleep: sys
+            # Control de sueño (2026-12-05): estado real de cada chip justo antes de dormir, leído de
+            # sus registros. "OK" = quedó como corresponde para gastar lo mínimo.
+            - lambda: |-
+                uint8_t v = 0, b[2] = {0, 0};
+                // Háptico DRV2605L: MODE (0x01) bit 6 = standby.
+                if (id(haptic).read_byte(0x01, &v))
+                  ESP_LOGI("sueño", "háptico: MODE=0x%02X, standby %s", v, (v & 0x40) ? "OK" : "NO");
+                else
+                  ESP_LOGW("sueño", "háptico: no responde");
+                // Medidor MAX17048: MODE (0x06) bit 12 = hibernando; HIBRT (0x0A) 0x0000 = nunca hiberna.
+                if (id(gauge).read_bytes(0x06, b, 2)) {
+                  const uint16_t mode = (b[0] << 8) | b[1];
+                  uint16_t hibrt = 0;
+                  if (id(gauge).read_bytes(0x0A, b, 2))
+                    hibrt = (b[0] << 8) | b[1];
+                  ESP_LOGI("sueño", "medidor: %s ahora, HIBRT=0x%04X (%s)",
+                           (mode & 0x1000) ? "hibernando" : "activo", hibrt,
+                           hibrt == 0 ? "NO hiberna nunca" : "OK, hiberna solo con la batería quieta");
+                } else {
+                  ESP_LOGW("sueño", "medidor: no responde");
+                }
+                // Cargador BQ25896: ADC apagado (REG02 bits 7:6), sin carga de prueba en la batería
+                // (REG03 bit 7 BAT_LOADEN, 30 mA) y sin el elevador OTG (REG0B VBUS_STAT = 111).
+                uint8_t r02 = 0, r03 = 0, r0b = 0;
+                if (id(charger).read_byte(0x02, &r02) && id(charger).read_byte(0x03, &r03) &&
+                    id(charger).read_byte(0x0B, &r0b)) {
+                  ESP_LOGI("sueño", "cargador: REG02=0x%02X REG03=0x%02X REG0B=0x%02X; ADC %s, BAT_LOADEN %s, OTG %s",
+                           r02, r03, r0b, (r02 & 0xC0) ? "PRENDIDO" : "apagado OK",
+                           (r03 & 0x80) ? "PRENDIDO (30 mA)" : "apagado OK",
+                           ((r0b >> 5) == 7) ? "PRENDIDO" : "apagado OK");
+                } else {
+                  ESP_LOGW("sueño", "cargador: no responde");
+                }
+                // Amplificador y micrófono no tienen registros: se mira el nivel real de los pines que
+                // los apagan (SD_MODE del amplificador, reloj del micrófono, TRIG), ya retenidos en 0.
+                static const int held[] = {13, 14, 4};
+                static const char *const what[] = {"amplificador SD_MODE", "micrófono reloj", "TRIG"};
+                for (int i = 0; i < 3; i++) {
+                  gpio_input_enable((gpio_num_t) held[i]);
+                  const int lv = gpio_get_level((gpio_num_t) held[i]);
+                  ESP_LOGI("sueño", "%s (GPIO%d): %d %s", what[i], held[i], lv, lv == 0 ? "OK, apagado" : "EN ALTO");
+                }
             - lsm6dsv_cubo.arm_wake: imu
             - delay: 50ms
             - deep_sleep.enter: ds
@@ -504,6 +784,26 @@ script:
 interval:
   # Si el primer intento de dormir se bloqueó (dock, USB, OTA...) y después se
   # liberó, este chequeo vuelve a intentarlo mientras el cubo siga quieto.
+  # Al apoyarlo después de llevarlo en la mano, vuelve a escuchar balizas: pudo cambiar de cuarto.
+  - interval: 500ms
+    id: carry_watch
+    then:
+      - lambda: |-
+          // El dock fija hacia dónde es "adelante". Un cable USB de datos no es el dock.
+          id(imu).set_docked(id(docked).state && !id(usb_host).state);
+          static bool was_carried = false;
+          static uint32_t carry_since = 0;
+          const bool c = id(imu).is_carried();
+          if (!was_carried && c)
+            carry_since = millis();
+          if (was_carried && !c) {
+            // Más de 3 s en la mano es llevarlo a otro lado: el cuarto se decide de nuevo, sin
+            // histéresis. Darlo vuelta para cambiar de cara dura menos y no cuenta.
+            if (millis() - carry_since > 3000)
+              id(room).moved();
+            id(room_scan).execute();
+          }
+          was_carried = c;
   - interval: 15s
     id: sleep_retry
     then:
@@ -512,6 +812,24 @@ interval:
             lambda: 'return id(imu).is_idle();'
           then:
             - script.execute: go_to_sleep
+  # Autorrecuperación: si pasan 5 minutos despierto sin que Home Assistant esté conectado de
+  # verdad (suscripto a los estados), reinicia. Cubre el caso de cupos tomados por conexiones
+  # que nunca terminan el saludo cifrado: el reinicio de ESPHome por falta de clientes no lo ve,
+  # porque esas conexiones cuentan como clientes.
+  - interval: 30s
+    id: api_watchdog
+    then:
+      - lambda: |-
+          static uint32_t last_ok = 0;
+          const uint32_t now = millis();
+          if (id(api_server).is_connected_with_state_subscription() || last_ok == 0) {
+            last_ok = now;
+            return;
+          }
+          if (now - last_ok > 5 * 60 * 1000) {
+            ESP_LOGW("watchdog", "5 min sin Home Assistant: reinicio");
+            App.safe_reboot();
+          }
 
 # ----------------------------------------------------------------------------
 #  Entidades
@@ -523,8 +841,19 @@ binary_sensor:
       name: "Docked"
       on_press:
         - micro_wake_word.start:     # en el dock: wake word siempre activa
+        - script.execute: room_scan   # en el dock, igual que a batería: escucha hasta decidir y apaga
+        - script.execute: update_time_to_empty   # en el dock: borra la referencia de descarga
       on_release:
+        # Salió del dock con la carga terminada: en 6 h se aprende el tope del % (ver "Battery").
+        - lambda: |-
+            auto t = id(ha_time).now();
+            if (id(charge_status).state == "charge done" && t.is_valid()) {
+              id(soc_learn_t) = (uint32_t) t.timestamp;
+              id(soc_awake_s) = 0;
+            }
         - micro_wake_word.stop:      # a batería: solo gesto o botón
+        - script.execute: room_scan  # a batería: escucha hasta decidir y apaga
+        - script.execute: update_time_to_empty   # salió del dock: arranca el tramo de descarga
     charging:
       id: charging
       name: "Charging"
@@ -570,6 +899,51 @@ binary_sensor:
       name: "Motion"
 
 sensor:
+  # Señal Wi-Fi (2026-12-11): para ver si los cortes en el dock vienen con la señal baja.
+  - platform: wifi_signal
+    id: wifi_signal_db
+    name: "WiFi Signal"
+    update_interval: 30s
+    entity_category: diagnostic
+  # Horas restantes (2026-12-06): con el promedio real de descarga desde que salió del dock, sueño
+  # incluido. El CRATE del medidor solo ve los minutos despierto y daba "Unknown" o pocas horas.
+  # Hasta tener 6 h y 1 % de descarga desde que salió del dock usa la descarga del tramo anterior;
+  # la primera vez (sin tramo anterior) queda sin valor.
+  - platform: template
+    id: battery_time_to_empty
+    name: "Battery Time to Empty"
+    unit_of_measurement: "h"
+    device_class: duration
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+    # Lo mismo para leer (2026-12-07): "459 h" no se entiende; "19 days 3 hours" sí. Mes = 30 días.
+    on_value:
+      - lambda: |-
+          std::string s;
+          if (std::isnan(x)) {
+            s = id(docked).state ? "On dock" : "Calculating";
+          } else {
+            uint32_t h = (uint32_t) lroundf(x);
+            const uint32_t mo = h / 720; h %= 720;
+            const uint32_t d = h / 24; h %= 24;
+            auto add = [&s](uint32_t n, const char *unit) {
+              if (n == 0) return;
+              if (!s.empty()) s += " ";
+              s += std::to_string(n) + " " + unit + (n == 1 ? "" : "s");
+            };
+            add(mo, "month");
+            add(d, "day");
+            add(h, "hour");
+            if (s.empty()) s = "Less than 1 hour";
+          }
+          id(battery_time_left).publish_state(s);
+  - platform: template
+    id: face_number
+    name: "Face Number"
+    icon: mdi:numeric
+    accuracy_decimals: 0
+    update_interval: never
   - platform: max17048         # medidor ModelGauge (U5), colgado de BAT: % real, no estimado por tensión
     id: gauge
     address: 0x36
@@ -581,16 +955,48 @@ sensor:
     charge_rate:
       id: battery_rate
       name: "Battery Charge Rate"
-    time_to_empty:
-      id: battery_time_to_empty
-      name: "Battery Time to Empty"
     time_to_full:
       id: battery_time_to_full
       name: "Battery Time to Full"
     battery_level:
       id: battery_level
       name: "Battery"
+      # Corrección del % (2026-12-13; dormido son 125 µA medidos).
+      # El modelo genérico del MAX17048 lee una celda llena y asentada como ~93 % (log del 12-12:
+      # 97,7 % al salir del dock, 93,0 % a la mañana con medio punto de consumo real). Se reescala
+      # para que ese tope sea 100 % y el cero quede donde está. Además, a batería el % no sube
+      # (la recuperación de tensión al dormir lo hacía rebotar).
+      filters:
+        - lambda: |-
+            float top = id(soc_top);
+            float shown = std::min(100.0f, x * 100.0f / top);
+            if (id(docked).state) {
+              id(soc_shown) = shown;
+              return shown;
+            }
+            // Aprende el tope: 6 h después de salir del dock con la carga terminada, si casi no
+            // estuvo despierto, lo que marca el medidor es la celda llena ya asentada.
+            if (id(soc_learn_t) != 0) {
+              auto t = id(ha_time).now();
+              if (t.is_valid() && (uint32_t) t.timestamp >= id(soc_learn_t) + 6 * 3600) {
+                const uint32_t awake = id(soc_awake_s) + millis() / 1000;
+                if (awake <= 15 * 60 && x >= 80.0f) {
+                  top = std::max(80.0f, std::min(100.0f, 0.5f * top + 0.5f * x));
+                  ESP_LOGI("batería", "tope aprendido: %.1f %% (antes %.1f), %u s despierto", top, id(soc_top), (unsigned) awake);
+                  id(soc_top) = top;
+                  shown = std::min(100.0f, x * 100.0f / top);
+                } else {
+                  ESP_LOGI("batería", "tope sin aprender: %u s despierto, medidor %.1f %%", (unsigned) awake, x);
+                }
+                id(soc_learn_t) = 0;
+              }
+            }
+            if (id(soc_shown) >= 0.0f && shown > id(soc_shown))
+              shown = id(soc_shown);
+            id(soc_shown) = shown;
+            return shown;
       on_value:
+        - script.execute: update_time_to_empty
         - if:
             condition:
               lambda: 'return x <= 5;'
@@ -620,6 +1026,10 @@ sensor:
     vbus_voltage:
       id: vbus_voltage
       name: "Input Voltage"
+    ts_temperature:            # NTC NCP15XH103F03RC al lado del conector de la celda (5,23 k arriba, 30,1 k abajo)
+      id: battery_temperature
+      name: "Battery Temperature"
+      ntc_beta: 3380
   - platform: lsm6dsv_cubo
     knob_angle:
       id: knob_angle
@@ -631,12 +1041,16 @@ sensor:
     rssi:
       id: beacon_rssi
       name: "Beacon Signal"
+    room_beacon:               # minor de la baliza HELUX del ambiente; vacío si no hay
+      id: room_beacon
+      name: "Room Beacon"
 
 text_sensor:
-  - platform: lsm6dsv_cubo
-    face:
-      id: face
-      name: "Face Up"
+  - platform: template
+    id: battery_time_left
+    name: "Battery Time Left"
+    icon: mdi:battery-clock
+    update_interval: never
   - platform: bq25896
     charge_status:
       id: charge_status
@@ -661,86 +1075,6 @@ text_sensor:
 #  Ajustes que se cambian desde Home Assistant y quedan guardados en el cubo
 # ----------------------------------------------------------------------------
 text:
-  # Nombres de las caras. Face 1 a Face 6 = ejes +X, -X, +Y, -Y, +Z, -Z del sensor.
-  # Para saber cuál es cuál: poner la cara arriba y mirar "Face Up".
-  - platform: template
-    id: face_name_1
-    name: "Face 1"
-    icon: mdi:cube-outline
-    entity_category: config
-    mode: text
-    optimistic: true
-    restore_value: true
-    min_length: 1
-    max_length: 20
-    initial_value: ${face_x_plus}
-    on_value:
-      - lambda: 'id(imu).set_face_name(0, x);'
-  - platform: template
-    id: face_name_2
-    name: "Face 2"
-    icon: mdi:cube-outline
-    entity_category: config
-    mode: text
-    optimistic: true
-    restore_value: true
-    min_length: 1
-    max_length: 20
-    initial_value: ${face_x_minus}
-    on_value:
-      - lambda: 'id(imu).set_face_name(1, x);'
-  - platform: template
-    id: face_name_3
-    name: "Face 3"
-    icon: mdi:cube-outline
-    entity_category: config
-    mode: text
-    optimistic: true
-    restore_value: true
-    min_length: 1
-    max_length: 20
-    initial_value: ${face_y_plus}
-    on_value:
-      - lambda: 'id(imu).set_face_name(2, x);'
-  - platform: template
-    id: face_name_4
-    name: "Face 4"
-    icon: mdi:cube-outline
-    entity_category: config
-    mode: text
-    optimistic: true
-    restore_value: true
-    min_length: 1
-    max_length: 20
-    initial_value: ${face_y_minus}
-    on_value:
-      - lambda: 'id(imu).set_face_name(3, x);'
-  - platform: template
-    id: face_name_5
-    name: "Face 5"
-    icon: mdi:cube-outline
-    entity_category: config
-    mode: text
-    optimistic: true
-    restore_value: true
-    min_length: 1
-    max_length: 20
-    initial_value: ${face_z_plus}
-    on_value:
-      - lambda: 'id(imu).set_face_name(4, x);'
-  - platform: template
-    id: face_name_6
-    name: "Face 6"
-    icon: mdi:cube-outline
-    entity_category: config
-    mode: text
-    optimistic: true
-    restore_value: true
-    min_length: 1
-    max_length: 20
-    initial_value: ${face_z_minus}
-    on_value:
-      - lambda: 'id(imu).set_face_name(5, x);'
   # Habitación para los botones "Learn Beacon" y "Forget Room Beacons".
   - platform: template
     id: learn_room
@@ -750,6 +1084,16 @@ text:
     mode: text
     optimistic: true
     max_length: 24
+  # MAC de la baliza para "Learn Beacon" (por ejemplo la de "LD2450 BT MAC" del radar). Vacío = la
+  # más fuerte de las que están al lado del cubo con dirección fija.
+  - platform: template
+    id: learn_mac
+    name: "Beacon MAC to Learn"
+    icon: mdi:bluetooth
+    entity_category: config
+    mode: text
+    optimistic: true
+    max_length: 17
 
 select:
   - platform: template
@@ -768,6 +1112,127 @@ select:
       - "Face 5"
       - "Face 6"
     initial_option: ${assistant_face}
+  # Háptico: patrón por gesto. Mismas opciones, en el mismo orden, que el script haptic_play.
+  - platform: template
+    id: hap_rotate_sel
+    name: "Haptic Rotate"
+    icon: mdi:vibrate
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["Off", "Light", "Medium", "Click", "Double click", "Triple click", "Transition Click (58)", "Strong Click (1)", "Sharp Click (4)", "Double Click (10)", "Strong Click 1 (17)", "Long Double Sharp Tick (44)", "Pulsing Strong (52)"]
+    initial_option: "Light"
+  - platform: template
+    id: hap_slide_sel
+    name: "Haptic Slide"
+    icon: mdi:vibrate
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["Off", "Light", "Medium", "Click", "Double click", "Triple click", "Transition Click (58)", "Strong Click (1)", "Sharp Click (4)", "Double Click (10)", "Strong Click 1 (17)", "Long Double Sharp Tick (44)", "Pulsing Strong (52)"]
+    initial_option: "Medium"
+  - platform: template
+    id: hap_tap_sel
+    name: "Haptic Tap"
+    icon: mdi:vibrate
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["Off", "Light", "Medium", "Click", "Double click", "Triple click", "Transition Click (58)", "Strong Click (1)", "Sharp Click (4)", "Double Click (10)", "Strong Click 1 (17)", "Long Double Sharp Tick (44)", "Pulsing Strong (52)"]
+    initial_option: "Light"
+  - platform: template
+    id: hap_face_sel
+    name: "Haptic Face Change"
+    icon: mdi:vibrate
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["Off", "Light", "Medium", "Click", "Double click", "Triple click", "Transition Click (58)", "Strong Click (1)", "Sharp Click (4)", "Double Click (10)", "Strong Click 1 (17)", "Long Double Sharp Tick (44)", "Pulsing Strong (52)"]
+    initial_option: "Click"
+  - platform: template
+    id: haptic_freq_sel
+    name: "Haptic Frequency"
+    icon: mdi:sine-wave
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: ["160 Hz", "320 Hz"]    # resonancias del AFT14A903A: 160 Hz más fuerte, 320 Hz más seco
+    initial_option: "160 Hz"
+    on_value:
+      - lambda: 'id(haptic).set_lra_frequency(i == 1 ? 320.0f : 160.0f);'
+  # Prueba de los efectos de la ROM del DRV2605L (tabla 12.1.2 de SLOS854D). Solo los cortos:
+  # zumbidos, alertas, rampas y hums quedan afuera porque el reactor Alps no admite vibración
+  # sostenida. Al elegir uno se reproduce; "Play Haptic Effect" lo repite. No usa Haptic Strength.
+  - platform: template
+    id: hap_effect_sel
+    name: "Haptic Effect"
+    icon: mdi:vibrate
+    entity_category: config
+    optimistic: true
+    restore_value: false
+    options:
+      - "1 Strong Click 100%"
+      - "2 Strong Click 60%"
+      - "3 Strong Click 30%"
+      - "4 Sharp Click 100%"
+      - "5 Sharp Click 60%"
+      - "6 Sharp Click 30%"
+      - "7 Soft Bump 100%"
+      - "8 Soft Bump 60%"
+      - "9 Soft Bump 30%"
+      - "10 Double Click 100%"
+      - "11 Double Click 60%"
+      - "12 Triple Click 100%"
+      - "13 Soft Fuzz 60%"
+      - "17 Strong Click 1 100%"
+      - "18 Strong Click 2 80%"
+      - "19 Strong Click 3 60%"
+      - "20 Strong Click 4 30%"
+      - "21 Medium Click 1 100%"
+      - "22 Medium Click 2 80%"
+      - "23 Medium Click 3 60%"
+      - "24 Sharp Tick 1 100%"
+      - "25 Sharp Tick 2 80%"
+      - "26 Sharp Tick 3 60%"
+      - "27 Short Double Click Strong 1 100%"
+      - "28 Short Double Click Strong 2 80%"
+      - "29 Short Double Click Strong 3 60%"
+      - "30 Short Double Click Strong 4 30%"
+      - "31 Short Double Click Medium 1 100%"
+      - "32 Short Double Click Medium 2 80%"
+      - "33 Short Double Click Medium 3 60%"
+      - "34 Short Double Sharp Tick 1 100%"
+      - "35 Short Double Sharp Tick 2 80%"
+      - "36 Short Double Sharp Tick 3 60%"
+      - "37 Long Double Sharp Click Strong 1 100%"
+      - "38 Long Double Sharp Click Strong 2 80%"
+      - "39 Long Double Sharp Click Strong 3 60%"
+      - "40 Long Double Sharp Click Strong 4 30%"
+      - "41 Long Double Sharp Click Medium 1 100%"
+      - "42 Long Double Sharp Click Medium 2 80%"
+      - "43 Long Double Sharp Click Medium 3 60%"
+      - "44 Long Double Sharp Tick 1 100%"
+      - "45 Long Double Sharp Tick 2 80%"
+      - "46 Long Double Sharp Tick 3 60%"
+      - "52 Pulsing Strong 1 100%"
+      - "53 Pulsing Strong 2 60%"
+      - "54 Pulsing Medium 1 100%"
+      - "55 Pulsing Medium 2 60%"
+      - "56 Pulsing Sharp 1 100%"
+      - "57 Pulsing Sharp 2 60%"
+      - "58 Transition Click 1 100%"
+      - "59 Transition Click 2 80%"
+      - "60 Transition Click 3 60%"
+      - "61 Transition Click 4 40%"
+      - "62 Transition Click 5 20%"
+      - "63 Transition Click 6 10%"
+    initial_option: "1 Strong Click 100%"
+    on_value:
+      - if:
+          condition:
+            lambda: 'return millis() > 10000;'   # al arrancar se publica la opción inicial: no vibrar
+          then:
+            - drv2605.play: !lambda 'return (uint8_t) (x.empty() ? 1 : atoi(x.c_str()));'
 
 event:
   - platform: lsm6dsv_cubo
@@ -798,6 +1263,81 @@ number:
       - media_player.volume_set:
           id: mp
           volume: !lambda 'return x / 100.0f;'
+  - platform: template
+    id: slide_threshold_n
+    name: "Slide Threshold"
+    icon: mdi:gesture-swipe-horizontal
+    entity_category: config
+    min_value: 0.5
+    max_value: 5.0
+    step: 0.1
+    initial_value: 1.0
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: "m/s²"
+    on_value:
+      - lambda: 'id(imu).set_slide_threshold(x);'
+  # Cuántos dB más tiene que llegar la baliza de otro cuarto para cambiar, con el cubo quieto
+  # (2026-12-09). Más alto: menos saltos en el límite entre dos cuartos. Después de llevarlo en la
+  # mano no se usa: gana la más fuerte.
+  - platform: template
+    id: room_hysteresis_n
+    name: "Room Hysteresis"
+    icon: mdi:map-marker-distance
+    entity_category: config
+    min_value: 0
+    max_value: 15
+    step: 1
+    initial_value: 6
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: "dB"
+    on_value:
+      - lambda: 'id(room).set_hysteresis(x);'
+  # Fuerza del toque en la cara de arriba: más bajo = más sensible. El chip lo cuenta en pasos de 125 mg.
+  - platform: template
+    id: tap_threshold_n
+    name: "Tap Threshold"
+    icon: mdi:gesture-tap
+    entity_category: config
+    min_value: 125
+    max_value: 2000
+    step: 125
+    initial_value: 500
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: "mg"
+    on_value:
+      - lambda: 'id(imu).set_tap_threshold((uint16_t) x);'
+  # Grados de giro por paso de perilla: cada paso manda rotate_cw / rotate_ccw y vibra un tic.
+  - platform: template
+    id: knob_step_n
+    name: "Knob Step"
+    icon: mdi:knob
+    entity_category: config
+    min_value: 2
+    max_value: 90
+    step: 1
+    initial_value: 15
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: "°"
+    on_value:
+      - lambda: 'id(imu).set_step_degrees(x);'
+  - platform: template
+    id: haptic_strength
+    name: "Haptic Strength"
+    icon: mdi:vibrate
+    entity_category: config
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 100
+    optimistic: true
+    restore_value: true
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: 'id(haptic).set_max_amplitude(x);'
 
 button:
   - platform: template
@@ -817,7 +1357,16 @@ button:
     name: "Test Haptics"
     icon: mdi:vibrate
     on_press:
-      - drv2605.pulse: 3
+      - script.execute: {id: haptic_play, pattern: 3}
+  - platform: template
+    id: btn_haptic_effect
+    name: "Play Haptic Effect"
+    icon: mdi:play
+    entity_category: config
+    on_press:
+      - drv2605.play: !lambda |-
+          auto o = id(hap_effect_sel).current_option();
+          return (uint8_t) (o.empty() ? 1 : atoi(o.c_str()));
   - platform: template
     id: btn_ship_mode
     name: "Ship Mode"
@@ -825,6 +1374,21 @@ button:
     entity_category: config
     on_press:
       - bq25896.ship_mode: charger
+  # Después de una sesión de pruebas (2026-12-07): sin esto, el tramo de pruebas queda como la descarga
+  # "anterior" y el tiempo restante lo arrastra 6 h más después de cada paso por el dock.
+  - platform: template
+    id: btn_reset_tte
+    name: "Reset Battery Estimate"
+    icon: mdi:battery-sync
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(tte_ref_soc) = -1;
+          id(tte_ref_time) = 0;
+          id(tte_last_rate) = 0;
+          id(tte_seg_rate) = 0;
+          ESP_LOGI("batería", "estimación de autonomía borrada");
+      - script.execute: update_time_to_empty
   - platform: restart
     id: btn_restart
     name: "Restart"
@@ -837,8 +1401,11 @@ button:
     icon: mdi:access-point-plus
     entity_category: config
     on_press:
+      - script.execute: room_scan    # aprender necesita el escáner andando
+      - delay: 500ms
       - cubo_room.learn:
           room: !lambda 'return id(learn_room).state;'
+          address: !lambda 'return id(learn_mac).state;'
   - platform: template
     id: btn_forget_room
     name: "Forget Room Beacons"
