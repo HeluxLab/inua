@@ -124,6 +124,21 @@ CONFIG_SCHEMA = (
 )
 
 
+def _final_validate(config):
+    # El programa del ULP se compila con el compilador RISC-V, que en un ESP32-S3 ESPHome no
+    # instala salvo que se lo pidan. Las versiones sin esta función ya lo traen instalado.
+    if CONF_ULP_WAKE in config:
+        try:
+            from esphome.components.esp32 import add_idf_install_target
+        except ImportError:
+            return config
+        add_idf_install_target("esp32c3")
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
