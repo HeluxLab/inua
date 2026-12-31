@@ -165,7 +165,7 @@ updated over the air. One helper serves all your cubes; to use another one, set 
 ## Notes
 
 - Code comments and log messages are in Spanish for now. Entity names and values are in English.
-- Hardware design files are published separately on OSHWLab under CC BY-NC-SA 4.0.
+- Hardware design files are licensed under CC BY-NC-SA 4.0.
 
 ## License
 
